@@ -8,11 +8,12 @@ from contextlib import asynccontextmanager, suppress
 from datetime import date, timedelta
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, ConfigDict
 from .calendar import discover, CALENDAR, DiscoveryResult, DiscoveryError
+from .calendar_export import calendar_export
 from .store import Store, now
 
 STATIC=Path(__file__).parent/"static"
@@ -113,6 +114,10 @@ def create_app(db_path=None, discovery=discover, background=True):
     @app.get("/api/dashboard")
     def dashboard():
         return {**store.dashboard(),"syncing":state["syncing"],"calendar_url":CALENDAR,"live_booking":False,"version":"0.1.2"}
+    @app.get("/calendar/confirmed.ics")
+    def confirmed_calendar():
+        return Response(calendar_export(store.confirmed_classes()), media_type="text/calendar",
+                        headers={"Content-Disposition": 'attachment; filename="nextfit-confirmed.ics"'})
     @app.post("/api/discover")
     async def sync():
         if sync_lock.locked(): raise HTTPException(409,"Discovery already running")

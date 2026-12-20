@@ -18,6 +18,12 @@ async function api(url,method="GET",payload){const opts={method,headers:{"X-Next
 async function refresh(){data=await api("/api/dashboard");render();}
 async function act(fn,success){if(busy)return;busy=true;try{await fn();await refresh();if(success)show(success);}catch(e){show(e.message,true);}finally{busy=false;}}
 function status(c){
+ const booking = {
+  preparing:["Checking checkout","blue"], review:["Review ready","blue"], submitting:["Verifying submission","blue"],
+  confirmed:["Confirmed","good"], duplicate:["Already registered","good"], unknown:["Needs history check","warn"],
+  dry_run:["Dry run complete","blue"], blocked:["Blocked","warn"], declined:["Declined",""], interrupted:["Interrupted","warn"]
+ };
+ if(booking[c.status])return pill(...booking[c.status]);
  if(c.status==="demo_success")return pill("Simulated success","good");
  if(c.status==="demo_blocked")return pill("Simulation blocked","warn");
  if(c.status==="demo_full")return pill("Demo full","warn");
@@ -75,6 +81,14 @@ function renderUpcoming(){
  else visible.slice(0,20).forEach(c=>upcoming.append(classRow(c,false)));
 }
 function render(){
+ const bookingByClass=new Map();
+ data.booking_history.forEach(c=>{
+   if(["confirmed","duplicate","unknown","submitting"].includes(c.status)&&!bookingByClass.has(c.class_id))bookingByClass.set(c.class_id,c);
+ });
+ data.classes.forEach(c=>{
+   const booking=bookingByClass.get(c.id);
+   if(booking)Object.assign(c,{status:booking.status,detail:booking.detail});
+ });
  const s=data.settings,matching=data.classes.filter(c=>c.following&&!c.stale);
  $("portal-link").href=data.calendar_url;
  $("stat-rules").textContent=data.rules.filter(r=>r.enabled).length;
@@ -99,10 +113,12 @@ function render(){
    rules.append(row);
  });
  const history=$("history-list");history.replaceChildren();
- if(!data.history.length)empty(history,"No registration activity yet.");
- data.history.forEach(c=>{
+ const entries=[...data.booking_history,...data.history].sort((a,b)=>Date.parse(b.at)-Date.parse(a.at));
+ if(!entries.length)empty(history,"No registration activity yet.");
+ entries.forEach(c=>{
    const row=make("div","row"),content=make("div","grow");
    content.append(make("strong","",c.name+(c.source==="demo"?" · Demo":"")),make("p","",full(c.start_local)+" · "+c.location),make("p","",c.detail),make("p","",full(c.at_local)+(c.reference?" · "+c.reference:"")));
+   if(c.attempt_id)content.append(make("p","",(c.mode==="dry_run"?"Dry run":"Supervised")+" · "+c.attempt_id));
    row.append(content,status(c));history.append(row);
  });
  const events=$("event-list");events.replaceChildren();

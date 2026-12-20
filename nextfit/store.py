@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 from .calendar import TZ, UTC, opening, stamp, clean
+from .booking_store import BOOKING_SCHEMA
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 1, holiday_from TEXT, holiday_to TEXT, last_sync TEXT, sync_status TEXT NOT NULL DEFAULT 'Not run', last_tick TEXT);
@@ -29,6 +30,7 @@ class Store:
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            db.executescript(BOOKING_SCHEMA)
 
     @contextmanager
     def connection(self, write=False):
@@ -130,7 +132,7 @@ class Store:
                     # A closed card is valid for discovery, not a ready booking.
                     continue
                 if c["source"]=="perfectmind":
-                    status,detail,ref="manual_ready","Booking window open. Verify availability and final $0 total in PerfectMind; live submission not implemented.",None
+                    status,detail,ref="manual_ready","Booking window open. Verify availability and the final CAD $0.00 amount in PerfectMind.",None
                 elif c["demo_member"] != 1:
                     status,detail,ref="demo_blocked","Simulation: membership not verified.",None
                 elif c["demo_cents"] != 0:
@@ -160,10 +162,27 @@ class Store:
                 classes.append(c)
             log=[dict(r) for r in db.execute("SELECT a.*,c.name,c.location,c.start,c.source FROM attempts a JOIN classes c ON c.id=a.class_id ORDER BY a.at DESC LIMIT 100")]
             events=[dict(r) for r in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 30")]
-            for c in log:
+            booking_history = [dict(row) for row in db.execute(
+                """SELECT id AS attempt_id, class_id, name, location, start, status, detail, at, reference, lease_until,
+                          mode, 'perfectmind' AS source
+                   FROM booking_attempts ORDER BY at DESC, rowid DESC LIMIT 100"""
+            )]
+            for c in log + booking_history:
                 for key in ("start","at"): c[key+"_local"]=wall(c[key])
+                lease = c.pop("lease_until", None)
+                if c["status"] == "submitting" and lease <= stamp(clock):
+                    c["status"] = "unknown"
+                    c["detail"] = "Submission may have been interrupted. Reconcile this attempt before any new action."
             for e in events: e["at_local"]=wall(e["at"])
-            return dict(settings=settings,rules=rules,classes=classes,history=log,events=events,now=stamp(clock))
+            return dict(settings=settings,rules=rules,classes=classes,history=log,
+                        booking_history=booking_history,events=events,now=stamp(clock))
+
+    def confirmed_classes(self):
+        with self.connection() as db:
+            return db.execute(
+                """SELECT class_id, name, location, start, end, at FROM booking_attempts
+                   WHERE status='confirmed' ORDER BY start"""
+            ).fetchall()
 
     def seed_demo(self,clock=None):
         clock=clock or now()

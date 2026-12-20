@@ -1,6 +1,6 @@
 # NextFit v0.1.2 — personal Maple Ridge fitness planner
 
-A local, single-user assistant for discovering public fitness classes, following recurring classes, and calculating their registration openings exactly 50 elapsed hours before the start. **This release does not submit any live registration.** It is the first runnable project checkpoint, not a finished booking bot. Public occurrences become manual registration reminders; only artificial demo classes can produce simulated confirmations.
+A local, single-user assistant for discovering public fitness classes, following recurring classes, and calculating their registration openings exactly 50 elapsed hours before the start. This branch builds Phase 2 on the validated `v0.1.2` baseline. The dashboard continues to create manual reminders for public occurrences and simulated outcomes for demo classes. **Live PerfectMind submission is disabled pending an authenticated walkthrough.**
 
 ## Quick start on Ubuntu ThinkPad
 
@@ -33,7 +33,7 @@ For an opt-in public refresh every six hours:
 NEXTFIT_DISCOVERY_INTERVAL_MINUTES=360 python -m nextfit.app
 ```
 
-Minimum allowed interval is 60 minutes. Manual refresh is limited to one per minute; no aggressive retries. Discovery has a separate asynchronous worker so browser navigation does not delay the due-job scan. A failed or changed page never enables submission. Old or missing opportunities are marked stale and not newly scheduled. There is no guarantee of class availability, and the initial local discovery execution still needs testing.
+Minimum allowed interval is 60 minutes. Manual refresh is limited to one per minute; no aggressive retries. Discovery has a separate asynchronous worker so browser navigation does not delay the due-job scan. A failed or changed page never enables submission. Old or missing opportunities are marked stale and not newly scheduled. There is no guarantee of class availability, and each refresh is limited to the classes available through its four-page scan.
 
 ## Docker / Synology DS920+
 
@@ -54,28 +54,25 @@ ssh -L 8765:127.0.0.1:8765 YOUR_NAS_USER@YOUR_NAS_PRIVATE_ADDRESS
 
 Then open http://127.0.0.1:8765 on that machine. Optional dashboard basic authentication uses username `nextfit` and `NEXTFIT_DASHBOARD_PASSWORD`; credentials are not sent to PerfectMind. Do not expose plain HTTP to the LAN/internet. A direct mobile/Tailscale HTTPS reverse proxy is a future deployment configuration, not enabled here. Keep the Compose named volume `nextfit_data` for persistence and back it up with SQLite-aware tooling or while the container is stopped. Do not put the database or .env in Git.
 
-The Docker build has not been run in the authoring environment (Docker unavailable). Chromium needs to be installed using Playwright's official installation command; Dockerfile does this at build time. Use a single app process/replica. Test backup/restore before relying on production.
+The Phase 2 Docker build is pending because the authoring environment could not access the Docker daemon. Use the ThinkPad desktop for the authenticated walkthrough. Keep the private Playwright session out of the Docker volume and Synology deployment. Chromium needs to be installed using Playwright's official installation command; Dockerfile does this at build time. Use a single app process/replica. Test backup/restore before relying on production.
 
 ## Development and testing
 
 ```bash
-python -m pip install httpx
+python -m pip install httpx2
 python -m unittest discover -s tests -v
 node --test tests/test_filters.js
 python scripts/smoke_ui.py
 ```
 
-`scripts/smoke_ui.py` exercises the actual browser UI against a temporary SQLite database without contacting PerfectMind. It requires the Playwright browser installed. Set `CHROMIUM_PATH` only when using a working locally installed Chromium executable. Optional `SCREENSHOT_PATH` and `MOBILE_SCREENSHOT_PATH` save local screenshots. GitHub Actions runs both the backend and JavaScript filter suites; browser smoke validation is a local step.
+`scripts/smoke_ui.py` exercises the actual browser UI against a temporary SQLite database without contacting PerfectMind. It requires the Playwright browser installed. Set `CHROMIUM_PATH` only when using a working locally installed Chromium executable. Optional `SCREENSHOT_PATH` and `MOBILE_SCREENSHOT_PATH` save local screenshots. GitHub Actions runs the backend suite, synthetic Playwright booking tests, and the JavaScript filter suite. The offline dashboard smoke is a local step. All automated booking tests isolate the database and fulfill browser requests in-process with fictional account data.
 
-### Verification status (authoring environment)
+### Verification status
 
-- 42 backend tests passed using Python 3.12; 7 location-filter tests passed using Node.js; JavaScript syntax checks passed.
-- Public calendar inspected in a cloud browser on Dec 20, 2026. Date headers, class cards, displayed availability/price range, and occurrence landing link structure were observed.
-- Automated public adapter implementation is based on those observed selectors; actual execution from the user's ThinkPad is **not yet tested**.
-- Offline browser smoke was attempted but the workspace Chromium executable was missing. UI rendering and interaction tests are pending on ThinkPad.
-- Docker/Synology build pending.
-- Login, membership selection, authenticated $0 price, submission and confirmation selectors are **not yet inspected or implemented**.
-- No authentication credentials, live account data, payment information or session files were used.
+- The project owner validated Phase 1 discovery, location filtering and recurring scheduling on the Ubuntu ThinkPad.
+- A read-only refresh during Phase 2 returned 113 cards across the four expected public states. Public DOM fixture coverage checks that Closed cards and repeated course numbers on different dates preserve their distinct occurrence IDs.
+- Phase 2 authenticated tests exercise synthetic checkout and history pages in Chromium. The actual signed-in membership, final amount due, and history controls still require the local walkthrough.
+- Docker build and Synology verification are pending.
 
 ## Important scheduling information
 
@@ -85,11 +82,23 @@ The City confirms 50 hours before land fitness class start. NextFit calculates b
 - Maple Ridge time change: https://www.mapleridge.ca/news/city-maple-ridge-reminds-residents-no-clock-change-nov-1
 - Portal: https://cityofmapleridge.perfectmind.com/23724/Reports/BookMe4BookingPages/Classes?calendarId=108b2c72-baca-46b1-8825-6650e09af976&widgetId=47fd20cf-24b1-4cbe-89a0-d25473cacb49&embed=False
 
-The project owner reported on Dec 20, 2026 that City staff confirmed by telephone that automating bookings on one personal account does not break their rules. This is the owner's report, not an independently verified written policy. Maintain single-account, moderate-rate, ordinary UI interaction; stop on challenge, consent or unexpected checkout states.
+The project owner reported on Dec 20, 2026 that City staff confirmed by telephone that automated booking for one personal account is permitted. Use the normal portal controls at a moderate rate and stop on a challenge, consent prompt or unexpected checkout state.
 
-## Next milestone
+## Phase 2 authenticated booking
 
-See **docs/PHASE_2_CODEX_PROMPT.md** for the guided local implementation plan. The essential dependency is one supervised authenticated checkout on the ThinkPad where the account holder verifies the monthly pass yields an actual final total of CAD $0.00. Never equate the public price range with the checkout total.
+On the ThinkPad, use the headed walkthrough from a local terminal:
+
+```bash
+python -m nextfit.booking_cli login
+python -m nextfit.booking_cli candidates
+python -m nextfit.booking_cli inspect OCCURRENCE_ID
+```
+
+Log in directly in Chromium. Type `SAVE` in the terminal after you see your signed-in account if you want to retain the session on this machine. Use `inspect` without an occurrence ID to start at the public calendar without saving a session. For a targeted walkthrough, refresh the calendar, follow the desired occurrence, and resume the scheduler before listing candidates. At checkout, stop before the final registration control.
+
+The booking engine supports explicit dry runs, one owner-approved final action, and history-only reconciliation. The real portal binding is disabled until the signed-in checkout and registration history UI are verified locally. The dashboard has no submission control or unattended booking worker.
+
+See [the Phase 2 runbook](docs/PHASE_2_RUNBOOK.md) for local data handling, the walkthrough, and the criteria for enabling supervised and unattended operation.
 
 ## v0.1.1 change
 
@@ -99,7 +108,7 @@ Added dynamic facility/location filters to Find classes and My upcoming classes.
 
 PerfectMind was observed returning `Closed` alongside Register, Waitlist, and More Info on December 20, 2026. The earlier parser rejected this state and stopped the entire import. v0.1.2 imports Closed cards with their actual state and excludes them from new ready-to-register reminders. It safely skips malformed/unrecognized cards, quarantines conflicting occurrence IDs, and displays fixed diagnostic reasons and counts in sync status and the activity log. An all-invalid snapshot is not applied. Public reads remain unauthenticated; live registration is disabled.
 
-If a refresh reports skipped cards, the imported list may be incomplete. A successful refresh does not prove live availability or $0 checkout. If discovery fails, send the safe sync status text (not account credentials or full browser traces). Local regression tests reproduce the observed Closed cards, mixed malformed/valid snapshots, conflicts, and all-invalid snapshots. A live refresh of the updated app on the ThinkPad remains to be verified.
+If a refresh reports skipped cards, the imported list may be incomplete. A successful refresh does not prove live availability or $0 checkout. If discovery fails, send the safe sync status text (not account credentials or full browser traces). Local regression tests reproduce the observed Closed cards, mixed malformed/valid snapshots, conflicts, and all-invalid snapshots.
 
 ### Upgrade an unmodified v0.1.1 installation
 

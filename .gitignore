@@ -10,6 +10,9 @@ __pycache__/
 playwright/.auth/
 session*.json
 storage_state*.json
+account.json
+account.key
+browser.lock
 captures/
 test-results/
 *.har

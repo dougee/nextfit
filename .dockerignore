@@ -7,3 +7,7 @@ captures
 *.db
 *.har
 storage_state*.json
+**/storage_state*.json
+**/account.json
+**/account.key
+**/browser.lock
