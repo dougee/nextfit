@@ -5,7 +5,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from .booking import Registration, Review, validate_review
 from .booking_store import BookingError
 from .calendar import BASE, clean
-from .perfectmind_session import same_origin
+from .perfectmind_session import PORTAL_ORIGINS, disallowed_navigation, portal_origin, same_origin
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,9 @@ class Workflow:
     no_payment_label: str
     payment_controls: tuple[str, ...]
     submit: str
+    checkout_origin: str = BASE
+    checkout_frame: str | None = None
+    selection_in_checkout: bool = False
 
 
 # Supply this binding only after the local walkthrough verifies each live control.
@@ -61,17 +64,18 @@ MAPLE_RIDGE_WORKFLOW: Workflow | None = None
 
 
 class PlaywrightBooking:
-    def __init__(self, page, workflow, *, origin=BASE):
+    def __init__(self, page, workflow):
         self.page = page
         self.workflow = workflow
-        self.origin = origin
+        if workflow.checkout_origin not in PORTAL_ORIGINS:
+            raise BookingError("origin")
         self.interrupted = False
         self.external_navigation = False
         page.context.on("request", self._navigation)
         self._watch(page)
 
     def _navigation(self, request):
-        if request.is_navigation_request() and not same_origin(request.url, self.origin):
+        if disallowed_navigation(request):
             self.external_navigation = True
 
     def _watch(self, page):
@@ -90,12 +94,16 @@ class PlaywrightBooking:
     def _visible(root, selector):
         return root.locator(selector).filter(visible=True)
 
-    def _guard(self, page):
-        if self.external_navigation or not same_origin(page.url, self.origin):
+    def _guard(self, page, surface=None, origin=None):
+        surface = page if surface is None else surface
+        if (self.external_navigation or not portal_origin(page.url) or not portal_origin(surface.url)
+                or (origin is not None and not same_origin(surface.url, origin))):
             raise BookingError("origin")
-        if self.interrupted or any(self._visible(page, rule).count() for rule in self.workflow.challenges):
+        documents = (page,) if surface is page else (page, surface)
+        if self.interrupted or any(self._visible(doc, rule).count()
+                                   for doc in documents for rule in self.workflow.challenges):
             raise BookingError("challenge")
-        if self._visible(page, self.workflow.login).count():
+        if any(self._visible(doc, self.workflow.login).count() for doc in documents):
             raise BookingError("auth")
 
     def _read(self, root, selector, code="checkout"):
@@ -115,28 +123,29 @@ class PlaywrightBooking:
             self._read(root, fields.location, "occurrence"),
         )
 
-    def _screen(self, page, selector):
-        self._guard(page)
-        screen = self._visible(page, selector)
+    def _screen(self, page, selector, surface=None, origin=None):
+        surface = page if surface is None else surface
+        self._guard(page, surface, origin)
+        screen = self._visible(surface, selector)
         try:
             screen.wait_for(state="visible")
         except PlaywrightTimeout:
-            self._guard(page)
+            self._guard(page, surface, origin)
             raise BookingError("checkout") from None
-        self._guard(page)
+        self._guard(page, surface, origin)
         if screen.count() != 1:
             raise BookingError("checkout")
         return screen
 
-    def _button(self, page, root, selector):
-        self._guard(page)
+    def _button(self, page, root, selector, surface=None, origin=None):
+        self._guard(page, surface, origin)
         button = self._visible(root, selector)
         if button.count() != 1 or not button.is_enabled():
             raise BookingError("checkout")
         return button
 
-    def _choose(self, page, root, selector, label, code):
-        self._guard(page)
+    def _choose(self, page, root, selector, label, code, surface, origin):
+        self._guard(page, surface, origin)
         control = self._visible(root, selector)
         if control.count() != 1 or not control.is_enabled():
             raise BookingError(code)
@@ -149,12 +158,31 @@ class PlaywrightBooking:
             raise BookingError(code)
 
     def _visit(self, page, url):
-        if not same_origin(url, self.origin):
+        if not same_origin(url):
             raise BookingError("origin")
         response = page.goto(url, wait_until="domcontentloaded")
-        self._guard(page)
+        self._guard(page, origin=BASE)
         if response is None or response.status >= 400:
             raise BookingError("checkout")
+
+    def _checkout_surface(self):
+        w = self.workflow
+        page = self.page
+        if w.checkout_frame is None:
+            self._guard(page, origin=w.checkout_origin)
+            return page
+        self._guard(page, origin=BASE)
+        iframe = self._screen(page, w.checkout_frame, origin=BASE)
+        frame = iframe.element_handle().content_frame()
+        if frame is None or frame.parent_frame != page.main_frame:
+            raise BookingError("checkout")
+        try:
+            frame.wait_for_url(lambda url: same_origin(url, w.checkout_origin), wait_until="domcontentloaded")
+        except PlaywrightTimeout:
+            self._guard(page)
+            raise BookingError("checkout") from None
+        self._guard(page, frame, w.checkout_origin)
+        return frame
 
     def history(self, target, account):
         w = self.workflow
@@ -162,7 +190,7 @@ class PlaywrightBooking:
         self._watch(page)
         try:
             self._visit(page, w.history_url)
-            screen = self._screen(page, w.history_ready)
+            screen = self._screen(page, w.history_ready, origin=BASE)
             if self._read(page, w.account, "auth") != account.account:
                 raise BookingError("auth")
             matches = []
@@ -180,7 +208,7 @@ class PlaywrightBooking:
                     if reference.count() > 1:
                         raise BookingError("checkout")
                     matches.append(clean(reference.inner_text()) if reference.count() else "")
-            self._guard(page)
+            self._guard(page, origin=BASE)
             if len(matches) > 1:
                 raise BookingError("checkout")
             return matches[0] if matches else None
@@ -191,29 +219,33 @@ class PlaywrightBooking:
         w = self.workflow
         page = self.page
         self._visit(page, target.url)
-        landing = self._screen(page, w.landing)
+        landing = self._screen(page, w.landing, origin=BASE)
         if self._read(page, w.account, "auth") != account.account:
             raise BookingError("auth")
         if self._occurrence(landing, w.landing_occurrence) != Registration.for_occurrence(target):
             raise BookingError("occurrence")
         if self._read(landing, w.availability, "availability") != w.available_label:
             raise BookingError("availability")
-        self._button(page, landing, w.begin).click()
-        selection = self._screen(page, w.selection)
-        self._choose(page, selection, w.participant_select, account.participant, "participant")
-        self._choose(page, selection, w.membership_select, account.membership, "membership")
+        self._button(page, landing, w.begin, origin=BASE).click()
+        surface = self._checkout_surface() if w.selection_in_checkout else page
+        origin = w.checkout_origin if w.selection_in_checkout else BASE
+        selection = self._screen(page, w.selection, surface, origin)
+        self._choose(page, selection, w.participant_select, account.participant, "participant", surface, origin)
+        self._choose(page, selection, w.membership_select, account.membership, "membership", surface, origin)
         # A collapsed single-step checkout must have its own reviewed binding.
-        if self._visible(page, w.checkout).count() or self._visible(page, w.submit).count():
+        if self._visible(surface, w.checkout).count() or self._visible(surface, w.submit).count():
             raise BookingError("checkout")
-        self._button(page, selection, w.advance).click()
+        self._button(page, selection, w.advance, surface, origin).click()
 
     def review(self):
         w = self.workflow
         page = self.page
-        screen = self._screen(page, w.checkout)
-        self._button(page, screen, w.submit)
+        surface = self._checkout_surface()
+        screen = self._screen(page, w.checkout, surface, w.checkout_origin)
+        self._button(page, screen, w.submit, surface, w.checkout_origin)
+        documents = (page,) if surface is page else (page, surface)
         review = Review(
-            account=self._read(page, w.account, "auth"),
+            account=self._read(surface, w.account, "auth"),
             participants=tuple(clean(p.inner_text()) for p in self._visible(screen, w.checkout_participants).all()),
             membership=self._read(screen, w.checkout_membership, "membership"),
             membership_valid=self._read(screen, w.membership_state, "membership") == w.active_label,
@@ -221,13 +253,15 @@ class PlaywrightBooking:
                         for item in self._visible(screen, w.checkout_items).all()),
             amount_due=self._read(screen, w.amount_due, "price"),
             payment_required=self._read(screen, w.payment_state, "payment") != w.no_payment_label
-            or any(self._visible(page, rule).count() for rule in w.payment_controls),
+            or any(self._visible(doc, rule).count() for doc in documents for rule in w.payment_controls),
             available=self._read(screen, w.checkout_availability, "availability") == w.available_label,
         )
-        self._guard(page)
+        self._guard(page, surface, w.checkout_origin)
         return review
 
     def final_control(self, target, account):
         validate_review(self.review(), target, account)
-        screen = self._screen(self.page, self.workflow.checkout)
-        return self._button(self.page, screen, self.workflow.submit).click
+        w = self.workflow
+        surface = self._checkout_surface()
+        screen = self._screen(self.page, w.checkout, surface, w.checkout_origin)
+        return self._button(self.page, screen, w.submit, surface, w.checkout_origin).click

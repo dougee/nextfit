@@ -1,4 +1,5 @@
 """Browser contract tests on synthetic HTML. Every request is fulfilled or aborted in-process."""
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,9 @@ from nextfit.booking import run_booking
 from nextfit.booking_store import BookingLedger
 from nextfit.calendar import BASE, EXTRACT, parse_rows
 from nextfit.perfectmind_booking import OccurrenceFields, PlaywrightBooking, Workflow
+from nextfit.perfectmind_session import (
+    CHECKOUT_ORIGIN, BrowserDiagnostics, LocalSession, install_navigation_guard, portal_origin,
+)
 from nextfit.store import Store
 from test_booking import ACCOUNT, CLASS
 from test_nextfit import CLOCK, ROW
@@ -42,40 +46,54 @@ def occurrence_markup(location=CLASS["location"]):
     )
 
 
-class BrowserTest(unittest.TestCase):
+class BrowserContract:
     @classmethod
     def setUpClass(cls):
         cls.playwright = sync_playwright().start()
         cls.addClassCleanup(cls.playwright.stop)
-        if not Path(cls.playwright.chromium.executable_path).is_file():
-            raise unittest.SkipTest("Playwright Chromium is not installed")
-        cls.browser = cls.playwright.chromium.launch(headless=True)
+        engine = getattr(cls.playwright, cls.engine)
+        if not Path(engine.executable_path).is_file():
+            raise unittest.SkipTest(f"Playwright {cls.engine} is not installed")
+        cls.browser = engine.launch(headless=True)
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.store = Store(Path(temporary.name) / "isolated.db")
+        self.directory = Path(temporary.name)
+        self.store = Store(self.directory / "isolated.db")
         self.store.import_classes([CLASS], "perfectmind", CLOCK)
         self.store.follow(CLASS["id"])
         self.store.set_settings(False, None, None)
         self.ledger = BookingLedger(self.store, lambda: CLOCK, "fixture")
-        self.context = self.browser.new_context()
+        self.context = self.browser.new_context(locale="en-CA", timezone_id="America/Vancouver", service_workers="block")
         self.addCleanup(self.context.close)
         self.context.set_default_timeout(750)
         self.context.route("**/*", self.route)
+        self.diagnostics = BrowserDiagnostics()
+        install_navigation_guard(self.context, self.diagnostics)
+        self.context.on("requestfailed", self.diagnostics.request_failed)
         self.page = self.context.new_page()
+        self.page.on("console", self.diagnostics.console)
         self.portal = PlaywrightBooking(self.page, WORKFLOW)
         self.scenario = ""
         self.submissions = 0
+        self.embedded = False
 
     def route(self, route):
         url = urlsplit(route.request.url)
-        if (url.scheme, url.netloc) != ("https", "cityofmapleridge.perfectmind.com"):
+        origin = portal_origin(route.request.url)
+        if not origin:
             route.abort()
             return
         account = f'<p id="account">{ACCOUNT.account}</p>'
         page = account
+        headers = {}
+        if self.embedded and origin == CHECKOUT_ORIGIN and url.path != "/fixture/login-to-checkout":
+            cookies = route.request.all_headers().get("cookie", "")
+            if "fixture-checkout=signed-in" not in cookies:
+                route.fulfill(status=200, content_type="text/html", body='<form id="sign-in">Sign in</form>')
+                return
         if url.path == "/fixture/history":
             if self.scenario == "expired":
                 page = '<form id="sign-in">Sign in</form>'
@@ -94,8 +112,15 @@ class BrowserTest(unittest.TestCase):
             availability = "Full" if self.scenario == "unavailable" else "Available"
             page += (
                 f'<section id="landing">{occurrence_markup()}<p id="availability">{availability}</p>'
-                '<a id="begin" href="/fixture/selection">Continue to registration</a></section>'
+                f'<a id="begin" href="/fixture/{"wrapper" if self.embedded else "selection"}">Continue to registration</a></section>'
             )
+        elif origin == BASE and url.path == "/fixture/wrapper":
+            frame_origin = CHECKOUT_ORIGIN if self.scenario != "foreign iframe" else "https://store-ca.perfectmind.com.invalid"
+            entry = "selection" if self.scenario == "restore session" else "login-to-checkout"
+            page += f'<iframe id="checkout-frame" src="{frame_origin}/fixture/{entry}?cart=private-fixture"></iframe>'
+        elif origin == CHECKOUT_ORIGIN and url.path == "/fixture/login-to-checkout":
+            headers["Set-Cookie"] = "fixture-checkout=signed-in; Secure; HttpOnly; SameSite=Lax; Path=/"
+            page += "<script>location.replace('/fixture/selection')</script>"
         elif url.path == "/fixture/selection":
             page += (
                 f'<section id="selection"><select id="participant"><option value="">Choose</option>'
@@ -120,13 +145,15 @@ class BrowserTest(unittest.TestCase):
                 f'<p id="pay-state">No payment required</p>{extra}'
                 f'<a id="{final_id}" href="/fixture/receipt">Register</a></section>'
             )
+            if self.scenario == "iframe console":
+                page += "<script>console.warn('cookie warning at ?cart=private-fixture')</script>"
         elif url.path == "/fixture/receipt":
             self.submissions += 1
             page += "<p>Receipt</p>"
         else:
             route.abort()
             return
-        route.fulfill(status=200, content_type="text/html", body=page)
+        route.fulfill(status=200, content_type="text/html", body=page, headers=headers)
 
     def status(self, approve=None):
         return run_booking(self.ledger, self.portal, ACCOUNT, CLASS["id"], approve=approve).status
@@ -159,6 +186,50 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(self.status(lambda target: True), "unknown")
         self.assertEqual(self.submissions, 1)
 
+    def embedded_workflow(self):
+        self.embedded = True
+        self.portal = PlaywrightBooking(self.page, replace(
+            WORKFLOW, checkout_frame="#checkout-frame", checkout_origin=CHECKOUT_ORIGIN, selection_in_checkout=True,
+        ))
+
+    def test_embedded_checkout_dry_run_with_session_restore(self):
+        self.embedded_workflow()
+        self.assertEqual(self.status(), "dry_run")
+        self.assertEqual(self.submissions, 0)
+        session = LocalSession(self.directory / "private")
+        session.save_state(self.context, self.engine)
+        another = self.browser.new_context(storage_state=session.load_state(self.engine))
+        self.addCleanup(another.close)
+        another.route("**/*", self.route)
+        install_navigation_guard(another)
+        self.scenario = "restore session"
+        restored = another.new_page()
+        restored.goto(BASE + "/fixture/wrapper")
+        restored.frame_locator("#checkout-frame").locator("#selection").wait_for(timeout=2000)
+
+    def test_embedded_checkout_enforces_safeguards(self):
+        self.embedded_workflow()
+        for scenario in ("paid", "wrong participant", "expired pass", "wrong class", "duplicate"):
+            with self.subTest(scenario=scenario):
+                self.scenario = scenario
+                expected = "duplicate" if scenario == "duplicate" else "blocked"
+                self.assertEqual(self.status(lambda target: self.fail("Unexpected approval request")), expected)
+                self.assertEqual(self.submissions, 0)
+
+    def test_embedded_checkout_never_uses_an_unapproved_host(self):
+        self.embedded_workflow()
+        self.scenario = "foreign iframe"
+        self.assertEqual(self.status(), "blocked")
+        self.assertEqual(self.diagnostics.counts["other destination", "navigation blocked by NextFit"], 1)
+        self.assertNotIn("private-fixture", str(self.diagnostics.counts))
+
+    def test_embedded_console_messages_are_classified_without_raw_text(self):
+        self.embedded_workflow()
+        self.scenario = "iframe console"
+        self.assertEqual(self.status(), "dry_run")
+        self.assertIn(("store-ca.perfectmind.com", "cookie warning"), self.diagnostics.counts)
+        self.assertNotIn("private-fixture", str(self.diagnostics.counts))
+
     def test_public_card_dom_preserves_same_course_on_different_dates(self):
         def date_card(day, date, action):
             onclick = escape(ROW["onclick"].replace("20261220", date), quote=True)
@@ -180,3 +251,11 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual([item["action"] for item in result.items], ["Closed", "Register"])
         self.assertEqual({item["course"] for item in result.items}, {"#100674"})
         self.assertEqual(len({item["id"] for item in result.items}), 2)
+
+
+class ChromiumBrowserTest(BrowserContract, unittest.TestCase):
+    engine = "chromium"
+
+
+class FirefoxBrowserTest(BrowserContract, unittest.TestCase):
+    engine = "firefox"

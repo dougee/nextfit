@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from playwright.sync_api import Error as PlaywrightError
 
@@ -254,6 +255,29 @@ class ReviewTest(unittest.TestCase):
 
 
 class SessionTest(unittest.TestCase):
+    def test_booking_defaults_to_firefox_and_keeps_chromium_selectable(self):
+        from nextfit.booking_cli import arguments
+
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(arguments(["login"]).browser, "firefox")
+        with patch.dict(os.environ, NEXTFIT_BOOKING_BROWSER="chromium"):
+            self.assertEqual(arguments(["login"]).browser, "chromium")
+            self.assertEqual(arguments(["--browser", "firefox", "login"]).browser, "firefox")
+
+    def test_checkout_origin_requires_the_exact_https_host(self):
+        from nextfit.perfectmind_session import CHECKOUT_ORIGIN, portal_origin
+
+        self.assertEqual(portal_origin(CHECKOUT_ORIGIN + "/test"), CHECKOUT_ORIGIN)
+        for url in (
+            "http://store-ca.perfectmind.com",
+            "https://store-ca.perfectmind.com.invalid",
+            "https://store-ca.perfectmind.com:444",
+            "https://other.perfectmind.com",
+            "https://store-ca.perfectmind.com@unrelated.example",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(portal_origin(url))
+
     def test_private_state_and_single_process_lock(self):
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / "private"
@@ -270,23 +294,39 @@ class SessionTest(unittest.TestCase):
 
     def test_state_filters_origins_and_rejects_read_through_symlink(self):
         from nextfit.calendar import BASE
+        from nextfit.perfectmind_session import CHECKOUT_ORIGIN
 
         class Context:
-            def storage_state(self):
+            def storage_state(self, *, indexed_db):
+                if not indexed_db:
+                    raise AssertionError("The snapshot should include IndexedDB")
                 return {
-                    "cookies": [{"domain": "cityofmapleridge.perfectmind.com"}, {"domain": "unrelated.example"}],
-                    "origins": [{"origin": BASE}, {"origin": "https://unrelated.example"}],
+                    "cookies": [
+                        {"domain": "cityofmapleridge.perfectmind.com"},
+                        {"domain": "store-ca.perfectmind.com", "sameSite": "Lax", "secure": True},
+                        {"domain": ".perfectmind.com"},
+                        {"domain": ".com"},
+                        {"domain": "unrelated.example"},
+                    ],
+                    "origins": [{"origin": BASE}, {"origin": CHECKOUT_ORIGIN}, {"origin": "https://unrelated.example"}],
                 }
 
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / "private"
             session = LocalSession(path)
             with session.exclusive():
-                session.save_state(Context())
-                self.assertEqual((path / "storage_state.json").stat().st_mode & 0o777, 0o600)
-                self.assertEqual(len(session.load("storage_state.json")["cookies"]), 1)
-                self.assertEqual(session.load("storage_state.json")["origins"], [{"origin": BASE}])
-                session.forget()
+                session.save_state(Context(), "chromium")
+                self.assertEqual((path / "storage_state.chromium.json").stat().st_mode & 0o777, 0o600)
+                self.assertIsNone(session.load_state("firefox"))
+                state = session.load_state("chromium")
+                self.assertEqual(state["cookies"], Context().storage_state(indexed_db=True)["cookies"][:3])
+                self.assertEqual(state["origins"], [{"origin": BASE}, {"origin": CHECKOUT_ORIGIN}])
+                (path / "storage_state.chromium.json").rename(path / "storage_state.json")
+                self.assertEqual(session.load_state("chromium"), state)
+                self.assertIsNone(session.load_state("firefox"))
+                session.save_state(Context(), "firefox")
+                session.forget("chromium")
+                self.assertIsNotNone(session.load_state("firefox"))
                 (path / "storage_state.json").symlink_to(path / "browser.lock")
                 with self.assertRaises(SessionError):
-                    session.load("storage_state.json")
+                    session.load_state("chromium")

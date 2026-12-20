@@ -1,6 +1,9 @@
 services:
   nextfit:
-    build: .
+    build:
+      context: .
+      args:
+        NEXTFIT_BOOKING_BROWSER: ${NEXTFIT_BOOKING_BROWSER:-firefox}
     ports:
       - "127.0.0.1:8765:8765"
     environment:

@@ -12,7 +12,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python -m playwright install --with-deps chromium
+python -m playwright install --with-deps chromium firefox
 python -m nextfit.app
 ```
 
@@ -54,7 +54,7 @@ ssh -L 8765:127.0.0.1:8765 YOUR_NAS_USER@YOUR_NAS_PRIVATE_ADDRESS
 
 Then open http://127.0.0.1:8765 on that machine. Optional dashboard basic authentication uses username `nextfit` and `NEXTFIT_DASHBOARD_PASSWORD`; credentials are not sent to PerfectMind. Do not expose plain HTTP to the LAN/internet. A direct mobile/Tailscale HTTPS reverse proxy is a future deployment configuration, not enabled here. Keep the Compose named volume `nextfit_data` for persistence and back it up with SQLite-aware tooling or while the container is stopped. Do not put the database or .env in Git.
 
-The Phase 2 Docker build is pending because the authoring environment could not access the Docker daemon. Use the ThinkPad desktop for the authenticated walkthrough. Keep the private Playwright session out of the Docker volume and Synology deployment. Chromium needs to be installed using Playwright's official installation command; Dockerfile does this at build time. Use a single app process/replica. Test backup/restore before relying on production.
+The Phase 2 Docker build is pending because the authoring environment could not access the Docker daemon. The image includes Firefox for the booking flow and Chromium for public discovery. To build a Chromium-only image, set `NEXTFIT_BOOKING_BROWSER=chromium` in the Compose `.env`. Use the ThinkPad desktop for the authenticated walkthrough and keep the private Playwright session out of the Docker volume and Synology deployment. Use a single app process and test backup and restore before relying on production.
 
 ## Development and testing
 
@@ -71,7 +71,7 @@ python scripts/smoke_ui.py
 
 - The project owner validated Phase 1 discovery, location filtering and recurring scheduling on the Ubuntu ThinkPad.
 - A read-only refresh during Phase 2 returned 113 cards across the four expected public states. Public DOM fixture coverage checks that Closed cards and repeated course numbers on different dates preserve their distinct occurrence IDs.
-- Phase 2 authenticated tests exercise synthetic checkout and history pages in Chromium. The actual signed-in membership, final amount due, and history controls still require the local walkthrough.
+- Phase 2 tests exercise synthetic embedded checkout, session restoration, and registration history in Chromium and Firefox. The owner reached the live final review in Playwright Firefox and verified the intended participant, active monthly membership, class occurrence, and CAD $0.00 total. The walkthrough stopped before submission. The automated checkout and history selectors still require validation on the live portal.
 - Docker build and Synology verification are pending.
 
 ## Important scheduling information
@@ -89,12 +89,12 @@ The project owner reported on Dec 20, 2026 that City staff confirmed by telephon
 On the ThinkPad, use the headed walkthrough from a local terminal:
 
 ```bash
-python -m nextfit.booking_cli login
+python -m nextfit.booking_cli --browser firefox login
 python -m nextfit.booking_cli candidates
-python -m nextfit.booking_cli inspect OCCURRENCE_ID
+python -m nextfit.booking_cli --browser firefox inspect OCCURRENCE_ID --diagnostics
 ```
 
-Log in directly in Chromium. Type `SAVE` in the terminal after you see your signed-in account if you want to retain the session on this machine. Use `inspect` without an occurrence ID to start at the public calendar without saving a session. For a targeted walkthrough, refresh the calendar, follow the desired occurrence, and resume the scheduler before listing candidates. At checkout, stop before the final registration control.
+Log in directly in the selected browser and type `SAVE` in the terminal once the signed-in account is visible. Firefox is the booking default. Pass `--browser chromium` before the command or set `NEXTFIT_BOOKING_BROWSER=chromium` to use Chromium. Each engine has separate saved state. Use `inspect --fresh` for a clean, unsaved comparison. Before checkout, check account history and choose an unbooked occurrence. At the final review, stop before the registration control.
 
 The booking engine supports explicit dry runs, one owner-approved final action, and history-only reconciliation. The real portal binding is disabled until the signed-in checkout and registration history UI are verified locally. The dashboard has no submission control or unattended booking worker.
 

@@ -6,12 +6,18 @@ import secrets
 import select
 import stat
 import sys
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 from .calendar import BASE, CALENDAR
+
+CHECKOUT_ORIGIN = "https://store-ca.perfectmind.com"
+PORTAL_ORIGINS = (BASE, CHECKOUT_ORIGIN)
+BROWSER_ENGINES = ("chromium", "firefox")
+DEFAULT_BROWSER = "firefox"
 
 
 class SessionError(RuntimeError):
@@ -24,6 +30,29 @@ def same_origin(url, origin=BASE):
         return (actual.scheme, actual.netloc) == (expected.scheme, expected.netloc)
     except ValueError:
         return False
+
+
+def portal_origin(url):
+    return next((origin for origin in PORTAL_ORIGINS if same_origin(url, origin)), None)
+
+
+def disallowed_navigation(request):
+    return request.is_navigation_request() and portal_origin(request.url) is None
+
+
+def _portal_storage(state):
+    domains = {urlsplit(origin).hostname for origin in PORTAL_ORIGINS}
+    domains |= {"." + host for host in domains} | {".perfectmind.com"}
+    return {
+        "cookies": [cookie for cookie in state["cookies"] if cookie["domain"] in domains],
+        "origins": [entry for entry in state["origins"] if portal_origin(entry["origin"])],
+    }
+
+
+def storage_filename(engine):
+    if engine not in BROWSER_ENGINES:
+        raise SessionError("Choose Chromium or Firefox for the authenticated browser.")
+    return f"storage_state.{engine}.json"
 
 
 class LocalSession:
@@ -64,15 +93,17 @@ class LocalSession:
         except (OSError, ValueError):
             raise SessionError("A private PerfectMind configuration file could not be read.") from None
 
-    def save_state(self, context):
-        state = context.storage_state()
-        hostname = urlsplit(BASE).hostname
-        state["origins"] = [entry for entry in state["origins"] if same_origin(entry["origin"])]
-        state["cookies"] = [
-            cookie for cookie in state["cookies"]
-            if hostname == cookie["domain"].lstrip(".")
-            or (cookie["domain"].startswith(".") and hostname.endswith(cookie["domain"]))
-        ]
+    def load_state(self, engine):
+        state = self.load(storage_filename(engine))
+        if state is None and engine == "chromium":
+            state = self.load("storage_state.json")
+        try:
+            return _portal_storage(state) if state is not None else None
+        except (TypeError, KeyError, AttributeError):
+            raise SessionError("The saved PerfectMind browser state is invalid.") from None
+
+    def save_state(self, context, engine):
+        state = _portal_storage(context.storage_state(indexed_db=True))
         # Keep NamedTemporaryFile's 0600 mode and atomically replace any old state.
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.directory, delete=False) as pending:
             path = Path(pending.name)
@@ -80,7 +111,7 @@ class LocalSession:
                 json.dump(state, pending)
                 pending.flush()
                 os.fsync(pending.fileno())
-                os.replace(path, self.directory / "storage_state.json")
+                os.replace(path, self.directory / storage_filename(engine))
             finally:
                 path.unlink(missing_ok=True)
 
@@ -101,34 +132,100 @@ class LocalSession:
                 raise SessionError("The local account binding key is invalid.")
             return key
 
-    def forget(self):
-        (self.directory / "storage_state.json").unlink(missing_ok=True)
+    def forget(self, engine):
+        (self.directory / storage_filename(engine)).unlink(missing_ok=True)
+        if engine == "chromium":
+            (self.directory / "storage_state.json").unlink(missing_ok=True)
+
+
+class BrowserDiagnostics:
+    """Count fixed event categories without retaining URLs or message bodies."""
+
+    def __init__(self):
+        self.counts = Counter()
+
+    @staticmethod
+    def host(url):
+        origin = portal_origin(url)
+        return urlsplit(origin).hostname if origin else "other destination"
+
+    def navigation_blocked(self, request):
+        self.counts[self.host(request.url), "navigation blocked by NextFit"] += 1
+
+    def response(self, response):
+        if response.request.is_navigation_request() or (portal_origin(response.url) and response.status >= 400):
+            self.counts[self.host(response.url), f"HTTP {response.status}"] += 1
+
+    def request_failed(self, request):
+        if not request.is_navigation_request() and not portal_origin(request.url):
+            return
+        codes = (
+            "ERR_ABORTED", "ERR_FAILED", "ERR_BLOCKED_BY_CLIENT", "ERR_BLOCKED_BY_RESPONSE",
+            "ERR_NAME_NOT_RESOLVED", "ERR_CONNECTION_REFUSED", "ERR_TIMED_OUT",
+            "NS_ERROR_FAILURE", "NS_BINDING_ABORTED", "NS_ERROR_UNKNOWN_HOST",
+        )
+        failure = request.failure or ""
+        code = next((code for code in codes if failure == code or failure == "net::" + code), "request failed")
+        self.counts[self.host(request.url), code] += 1
+
+    def console(self, message):
+        if message.type not in {"error", "warning"}:
+            return
+        markers = (
+            ("content security policy", "content security policy"), ("frame-ancestors", "frame policy"),
+            ("x-frame-options", "frame policy"), ("cookie", "cookie warning"),
+            ("cors", "cross-origin resource"), ("failed to load resource", "resource load"),
+        )
+        body = message.text.lower()
+        category = next((category for marker, category in markers if marker in body), "other browser warning or error")
+        self.counts[self.host(message.location.get("url", "")), category] += 1
+
+    def frame(self, frame):
+        if portal_origin(frame.url):
+            kind = "frame loaded" if frame.parent_frame else "page loaded"
+            self.counts[self.host(frame.url), kind] += 1
+
+    def report(self, engine):
+        print(f"{engine} browser diagnostics", flush=True)
+        for (host, event), count in sorted(self.counts.items()):
+            print(f"{host} | {event} | {count}", flush=True)
+
+
+def install_navigation_guard(context, diagnostics=None):
+    def guard(route):
+        request = route.request
+        if disallowed_navigation(request):
+            if diagnostics is not None:
+                diagnostics.navigation_blocked(request)
+            route.abort()
+        else:
+            route.fallback()
+
+    context.route("**/*", guard)
 
 
 @contextmanager
-def headed_page(storage_state=None):
+def headed_page(storage_state=None, *, engine=DEFAULT_BROWSER, diagnostics=None):
     from playwright.sync_api import sync_playwright
 
     if os.environ.get("DEBUG") or os.environ.get("PWDEBUG"):
         raise SessionError("Unset DEBUG and PWDEBUG before opening an authenticated browser.")
+    storage_filename(engine)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False)
+        browser = getattr(playwright, engine).launch(headless=False)
         try:
             context = browser.new_context(
                 timezone_id="America/Vancouver", locale="en-CA", storage_state=storage_state,
                 accept_downloads=False, service_workers="block",
             )
             context.set_default_timeout(7000)
+            install_navigation_guard(context, diagnostics)
             page = context.new_page()
-
-            def guard(route):
-                request = route.request
-                if request.is_navigation_request() and not same_origin(request.url):
-                    route.abort()
-                else:
-                    route.continue_()
-
-            context.route("**/*", guard)
+            if diagnostics is not None:
+                context.on("requestfailed", diagnostics.request_failed)
+                context.on("response", diagnostics.response)
+                page.on("console", diagnostics.console)
+                page.on("framenavigated", diagnostics.frame)
             yield page
         finally:
             browser.close()
@@ -142,7 +239,7 @@ def ask_in_terminal(page, prompt, *, timeout=600):
         raise SessionError("Run this command from a local interactive terminal.")
     print(prompt, flush=True)
     deadline = monotonic() + timeout
-    while monotonic() < deadline and not page.is_closed() and same_origin(page.url):
+    while monotonic() < deadline and not page.is_closed() and portal_origin(page.url):
         if select.select([sys.stdin], [], [], 0)[0]:
             line = sys.stdin.readline()
             return line.strip() if line else None
@@ -150,24 +247,25 @@ def ask_in_terminal(page, prompt, *, timeout=600):
     return None
 
 
-def walkthrough(session, *, login=False, save=False, review_url=None):
+def walkthrough(session, *, engine=DEFAULT_BROWSER, fresh=False, save=False, review_url=None, diagnostics=None):
     if not sys.stdin.isatty():
         raise SessionError("Run this command from a local interactive terminal.")
     with session.exclusive():
-        state = None if login else session.load("storage_state.json")
-        with headed_page(state) as page:
+        state = None if fresh else session.load_state(engine)
+        with headed_page(state, engine=engine, diagnostics=diagnostics) as page:
             page.on("popup", lambda popup: popup.close())
             page.goto(CALENDAR)
+            if review_url:
+                page.goto(review_url)
             if save:
                 answer = ask_in_terminal(
-                    page, "Log in manually in Chromium. When the signed-in account is visible, type SAVE here.",
+                    page, "Use the portal in the browser and stop before final submission. When signed in, "
+                    "type SAVE to retain this browser's session or press Enter to close.",
                 )
-                if answer != "SAVE" or not same_origin(page.url):
+                if answer != "SAVE" or not portal_origin(page.url):
                     raise SessionError("Session setup ended before storage was approved.")
-                session.save_state(page.context)
+                session.save_state(page.context, engine)
             else:
-                if review_url:
-                    page.goto(review_url)
                 ask_in_terminal(
-                    page, "Inspect the portal in Chromium. Stop before final submission. Press Enter here to close.",
+                    page, "Inspect the portal in the browser. Stop before final submission. Press Enter here to close.",
                 )
