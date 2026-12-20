@@ -1,0 +1,15 @@
+.env
+.venv/
+data/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+playwright/.auth/
+session*.json
+storage_state*.json
+captures/
+test-results/
+*.har

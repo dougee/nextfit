@@ -1,0 +1,4 @@
+fastapi==0.141.1
+uvicorn==0.52.1
+playwright==1.62.0
+tzdata==2026.6

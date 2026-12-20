@@ -1,0 +1,15 @@
+services:
+  nextfit:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      NEXTFIT_DASHBOARD_PASSWORD: ${NEXTFIT_DASHBOARD_PASSWORD:-}
+      NEXTFIT_DISCOVERY_INTERVAL_MINUTES: ${NEXTFIT_DISCOVERY_INTERVAL_MINUTES:-0}
+    volumes:
+      - nextfit_data:/data
+    restart: unless-stopped
+    init: true
+    shm_size: "256mb"
+volumes:
+  nextfit_data:
