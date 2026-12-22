@@ -5,7 +5,7 @@ from urllib.request import urlopen
 from playwright.sync_api import sync_playwright
 
 with tempfile.TemporaryDirectory() as td:
-    env={**os.environ,"NEXTFIT_DB":str(Path(td)/"test.db"),"NEXTFIT_PORT":"18765","NEXTFIT_HOST":"127.0.0.1","NEXTFIT_DISCOVERY_INTERVAL_MINUTES":"0","NEXTFIT_DASHBOARD_PASSWORD":""}
+    env={**os.environ,"NEXTFIT_DB":str(Path(td)/"test.db"),"NEXTFIT_PORT":"18765","NEXTFIT_HOST":"127.0.0.1","NEXTFIT_DISCOVERY_INTERVAL_MINUTES":"0","NEXTFIT_DASHBOARD_PASSWORD":"","NEXTFIT_TRIAL_APPROVED_RULE_ID":""}
     proc=subprocess.Popen([sys.executable,"-m","nextfit.app"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         for _ in range(80):
@@ -51,6 +51,14 @@ with tempfile.TemporaryDirectory() as td:
             page.get_by_text("Scheduler running",exact=True).wait_for()
             page.get_by_role("button",name="Check due classes now").click()
             page.get_by_text("Simulated success",exact=True).first.wait_for()
+            trial = page.locator("#booking-trial")
+            trial.get_by_text("Checking on schedule", exact=True).wait_for()
+            assert trial.get_by_role("button", name="Enable trial").is_disabled()
+            assert trial.get_by_role("combobox", name="Recurring class").locator("option").count() == 1
+            trial.get_by_role("checkbox", name="Session needs sign-in").check()
+            trial.get_by_role("button", name="Save notifications").click()
+            page.get_by_text("Notification settings saved.", exact=True).wait_for()
+            assert trial.get_by_role("checkbox", name="Session needs sign-in").is_checked()
             if os.getenv("SCREENSHOT_PATH"):
                 page.screenshot(path=os.environ["SCREENSHOT_PATH"],full_page=True)
             page.set_viewport_size({"width":390,"height":844})
@@ -58,7 +66,7 @@ with tempfile.TemporaryDirectory() as td:
             if os.getenv("MOBILE_SCREENSHOT_PATH"):
                 page.screenshot(path=os.environ["MOBILE_SCREENSHOT_PATH"],full_page=True)
             assert not errors,errors
-            print("PASS: location filters → demo → weekly rule → resume → simulated success; no horizontal mobile overflow or JS errors")
+            print("PASS: location filters, simulated booking, disabled trial controls, notification settings, and mobile layout")
             browser.close()
     finally:
         proc.terminate()

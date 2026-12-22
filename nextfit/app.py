@@ -1,4 +1,4 @@
-"""Local-only dashboard and durable scheduler. No live booking submission."""
+"""Local-only dashboard, reminders and the separately approved booking trial."""
 import asyncio
 import base64
 import hmac
@@ -13,9 +13,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, ConfigDict
+from . import __version__
 from .calendar import discover, CALENDAR, DiscoveryResult, DiscoveryError
 from .calendar_export import calendar_export
 from .store import Store, now
+from .trial import POLL_SECONDS, Trial, TrialError
+from .trial_runner import run_trial
 
 STATIC=Path(__file__).parent/"static"
 log=logging.getLogger("nextfit")
@@ -33,39 +36,62 @@ class Follow(BaseModel):
     model_config=ConfigDict(extra="forbid")
     location_scope: Literal["room", "facility"] = "room"
 
-def create_app(db_path=None, discovery=discover, background=True):
+class TrialRule(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    rule_id: int | None
+
+class TrialMode(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    mode: Literal["enabled", "paused", "disabled"]
+
+class TrialNotifications(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    desktop_events: list[Literal["success", "failure", "session", "manual"]]
+
+
+def create_app(db_path=None, discovery=discover, background=True, *, approved_trial_rule=None):
     store=Store(db_path or os.getenv("NEXTFIT_DB","data/nextfit.db"))
     sync_lock=asyncio.Lock()
+    trial_wake=asyncio.Event()
+    if background and approved_trial_rule is None:
+        configured_rule = os.getenv("NEXTFIT_TRIAL_APPROVED_RULE_ID", "")
+        if configured_rule:
+            approved_trial_rule = int(configured_rule)
+            if approved_trial_rule < 1:
+                raise ValueError("NEXTFIT_TRIAL_APPROVED_RULE_ID must identify a single real rule")
+    trial = Trial(store, now, approved_rule=approved_trial_rule)
     interval=int(os.getenv("NEXTFIT_DISCOVERY_INTERVAL_MINUTES","0"))
     if interval and interval<60:
         raise ValueError("Discovery interval must be 0 or at least 60 minutes")
     password=os.getenv("NEXTFIT_DASHBOARD_PASSWORD","")
     state={"syncing":False}
+    async def read_calendar():
+        state["syncing"]=True
+        state["last_attempt"]=now()
+        try:
+            result=await asyncio.to_thread(discovery)
+            if isinstance(result, DiscoveryResult):
+                items, warning = result.items, result.warning
+            else:
+                items, warning = result, ""
+            if not items:
+                raise DiscoveryError("No recognizable occurrences")
+            await asyncio.to_thread(store.import_classes,items,"perfectmind",warning=warning)
+            return True
+        except DiscoveryError as e:
+            log.warning("Public discovery failed: %s", str(e))
+            await asyncio.to_thread(store.sync_failed,"Public discovery failed: "+str(e))
+        except Exception as e:
+            log.warning("Public discovery failed: %s",type(e).__name__)
+            await asyncio.to_thread(store.sync_failed,"Public discovery failed ("+type(e).__name__+"). Check local diagnostics and try later.")
+        finally:
+            state["syncing"]=False
+        return False
+
     async def refresh():
         if sync_lock.locked(): return
         async with sync_lock:
-            state["syncing"]=True
-            state["last_attempt"]=now()
-            try:
-                result=await asyncio.to_thread(discovery)
-                if isinstance(result, DiscoveryResult):
-                    items, warning = result.items, result.warning
-                else:
-                    # Retain compatibility with injected fixture/adapter lists.
-                    items, warning = result, ""
-                if not items:
-                    raise DiscoveryError("No recognizable occurrences")
-                await asyncio.to_thread(store.import_classes,items,"perfectmind",warning=warning)
-            except DiscoveryError as e:
-                # Only fixed parser messages and counts, never raw page contents.
-                log.warning("Public discovery failed: %s", str(e))
-                await asyncio.to_thread(store.sync_failed,"Public discovery failed: "+str(e))
-            except Exception as e:
-                # Do not expose arbitrary browser logs or potential account data.
-                log.warning("Public discovery failed: %s",type(e).__name__)
-                await asyncio.to_thread(store.sync_failed,"Public discovery failed ("+type(e).__name__+"). Check local diagnostics and try later.")
-            finally:
-                state["syncing"]=False
+            await read_calendar()
     async def worker():
         while True:
             try:
@@ -79,9 +105,50 @@ def create_app(db_path=None, discovery=discover, background=True):
             if not sync_lock.locked() and (recent is None or now()-recent>=timedelta(minutes=interval)):
                 await refresh()
             await asyncio.sleep(30)
+
+    async def execute_trial(run):
+        try:
+            async with sync_lock:
+                recent = state.get("last_attempt")
+                if recent is not None:
+                    await asyncio.sleep(max(0, 60 - (now() - recent).total_seconds()))
+                refreshed = await asyncio.to_thread(trial.running, run) and await read_calendar()
+            if refreshed:
+                await asyncio.to_thread(run_trial, trial, run)
+            else:
+                await asyncio.to_thread(trial.finish, run, "blocked", "The trial stopped before a fresh public calendar could be verified.")
+        except Exception:
+            log.error("Controlled trial stopped unexpectedly")
+            await asyncio.to_thread(trial.finish, run, "failure", "The trial stopped unexpectedly. Review Activity before taking another action.")
+
+    async def trial_worker():
+        active = job = None
+        try:
+            while True:
+                if job is not None and job.done():
+                    try:
+                        await job
+                    except Exception:
+                        log.error("Controlled trial outcome could not be saved")
+                    active = job = None
+                trial_wake.clear()
+                try:
+                    run, delay = await asyncio.to_thread(trial.poll, active.authorization.run_id if active else None)
+                    if run is not None:
+                        active, job = run, asyncio.create_task(execute_trial(run))
+                except Exception:
+                    delay = POLL_SECONDS
+                    log.error("Controlled trial scheduler check failed")
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(trial_wake.wait(), timeout=delay)
+        finally:
+            if job is not None and not job.done():
+                await asyncio.to_thread(trial.stop_running, active)
+                await job
+
     @asynccontextmanager
     async def lifespan(app):
-        tasks=[asyncio.create_task(worker())] if background else []
+        tasks=[asyncio.create_task(worker()), asyncio.create_task(trial_worker())] if background else []
         if background and interval: tasks.append(asyncio.create_task(discovery_worker()))
         try:
             yield
@@ -89,7 +156,7 @@ def create_app(db_path=None, discovery=discover, background=True):
             for task in tasks: task.cancel()
             for task in tasks:
                 with suppress(asyncio.CancelledError): await task
-    app=FastAPI(title="NextFit",version="0.1.2",lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+    app=FastAPI(title="NextFit",version=__version__,lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.state.store=store
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1","[::1]"]+(["testserver"] if not background else []))
 
@@ -118,7 +185,32 @@ def create_app(db_path=None, discovery=discover, background=True):
     def index(): return (STATIC/"index.html").read_text()
     @app.get("/api/dashboard")
     def dashboard():
-        return {**store.dashboard(),"syncing":state["syncing"],"calendar_url":CALENDAR,"live_booking":False,"version":"0.1.2"}
+        return {**store.dashboard(),"syncing":state["syncing"],"calendar_url":CALENDAR,
+                "live_booking":False,"version":__version__,"booking_trial":trial.snapshot()}
+
+    def trial_control(control, *args):
+        try:
+            control(*args)
+        except TrialError as error:
+            raise HTTPException(409, str(error)) from None
+        trial_wake.set()
+        return trial.snapshot()
+
+    @app.put("/api/trial/rule")
+    async def select_trial_rule(value: TrialRule):
+        return trial_control(trial.select_rule, value.rule_id)
+
+    @app.put("/api/trial/mode")
+    async def set_trial_mode(value: TrialMode):
+        return trial_control(trial.set_mode, value.mode)
+
+    @app.put("/api/trial/notifications")
+    async def set_trial_notifications(value: TrialNotifications):
+        return trial_control(trial.set_desktop_events, value.desktop_events)
+
+    @app.post("/api/trial/continue")
+    async def continue_trial():
+        return trial_control(trial.continue_manual)
     @app.get("/calendar/confirmed.ics")
     def confirmed_calendar():
         return Response(calendar_export(store.confirmed_classes()), media_type="text/calendar",

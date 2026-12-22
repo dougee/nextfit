@@ -89,6 +89,36 @@ function renderUpcoming(){
  else if(!visible.length)empty(upcoming,"No upcoming classes at this location.");
  else visible.slice(0,20).forEach(c=>upcoming.append(classRow(c,false)));
 }
+function renderTrial(trial){
+ const select=$("trial-rule"), ruleForm=$("trial-rule-form"), notificationForm=$("trial-notifications");
+ const options=[{value:"",label:"Choose one real recurring rule"},...data.rules.filter(r=>r.source==="perfectmind").map(r=>({
+   value:String(r.id),label:`${r.name} · ${days[r.weekday]} ${r.local_time} · ${r.location} · rule ${r.id}${r.enabled?"":" (paused)"}`
+ }))];
+ const existing=Array.from(select.options,o=>({value:o.value,label:o.textContent}));
+ const selected=ruleForm.dataset.dirty ? select.value : String(trial.rule_id??"");
+ if(JSON.stringify(existing)!==JSON.stringify(options)){
+   select.replaceChildren(...options.map(o=>{const el=make("option","",o.label);el.value=o.value;return el;}));
+ }
+ select.value=selected;
+ select.disabled=$("trial-save-rule").disabled=trial.phase!=="draft"||trial.mode!=="disabled";
+ const states={confirmed:"Confirmed",duplicate:"Already registered",unknown:"Needs reconciliation",session:"Sign-in required",blocked:"Blocked",missed:"Opening missed",interrupted:"Interrupted",failure:"Failed"};
+ $("trial-status").textContent=trial.manual_verification?"Verification required":trial.phase==="finished"?(states[trial.outcome]||"Finished"):trial.phase==="running"?"Checking booking":{disabled:"Disabled",enabled:"Scheduled",paused:"Paused"}[trial.mode];
+ $("trial-status").className="pill "+(trial.outcome==="confirmed"?"good":trial.mode==="enabled"?"blue":"warn");
+ $("trial-banner").textContent=trial.mode==="enabled"?"One approved occurrence is scheduled for the controlled trial.":"Live trial booking is disabled or paused.";
+ $("trial-message").textContent=trial.detail||(trial.phase==="draft"&&!trial.approval_ready?"Select a draft rule. Enable requires separate local approval.":trial.phase==="draft"&&!trial.can_enable?"The selected rule and main scheduler must be active, with a fresh future opening.":"");
+ $("trial-opening-label").textContent=trial.phase==="finished"?"Trial opening":"Next booking opening";
+ $("trial-opening").textContent=full(trial.opening_local);
+ $("trial-start").textContent=full(trial.class_start_local);
+ $("trial-health").textContent=trial.healthy?"Checking on schedule":"No recent check";
+ $("trial-check").textContent=full(trial.last_check_local);
+ $("trial-enable").disabled=!trial.can_enable;
+ $("trial-pause").disabled=trial.mode!=="enabled";
+ $("trial-disable").disabled=trial.mode==="disabled";
+ $("trial-continue").hidden=!trial.manual_verification||trial.mode!=="enabled";
+ if(!notificationForm.dataset.dirty){
+   for(const input of notificationForm.querySelectorAll("input[name=event]"))input.checked=trial.desktop_events.includes(input.value);
+ }
+}
 function render(){
  const bookingByClass=new Map();
  data.booking_history.forEach(c=>{
@@ -136,12 +166,13 @@ function render(){
      const label=c.membership_check_stage==="final"?"Final membership check ":"Initial membership check ";
      content.append(make("p","",label+c.membership_type+" · Participant, date, activity and facility verified"));
    }
-   if(c.attempt_id)content.append(make("p","",(c.mode==="dry_run"?"Dry run":"Supervised")+" · "+c.attempt_id));
+   if(c.attempt_id)content.append(make("p","",({dry_run:"Dry run",trial:"Controlled trial",supervised:"Supervised"}[c.mode]||"Booking")+" · "+c.attempt_id));
    row.append(content,status(c));history.append(row);
  });
  const events=$("event-list");events.replaceChildren();
  if(!data.events.length)empty(events,"No system activity yet.");
  data.events.forEach(e=>{const el=make("div","event",e.detail);el.append(make("small","",full(e.at_local)+" · "+e.kind));events.append(el);});
+ renderTrial(data.booking_trial);
  renderCalendar();
 }
 for(const id of ["search","source","day","location"]){$(id).addEventListener("input",renderCalendar);}
@@ -154,5 +185,20 @@ $("holiday-form").addEventListener("input",()=>$("holiday-form").dataset.dirty="
 function saveHoliday(from,to){act(async()=>{await api("/api/settings","PUT",{paused:!!data.settings.paused,holiday_from:from||null,holiday_to:to||null});delete $("holiday-form").dataset.dirty;$("holiday-from").value=from||"";$("holiday-to").value=to||"";},"Holiday dates saved.");}
 $("holiday-form").onsubmit=e=>{e.preventDefault();saveHoliday($("holiday-from").value,$("holiday-to").value);};
 $("clear-holiday").onclick=()=>saveHoliday(null,null);
+$("trial-rule").onchange=()=>{$("trial-rule-form").dataset.dirty="yes";};
+$("trial-rule-form").onsubmit=e=>{e.preventDefault();act(async()=>{
+ await api("/api/trial/rule","PUT",{rule_id:$("trial-rule").value?Number($("trial-rule").value):null});
+ delete $("trial-rule-form").dataset.dirty;
+},"Trial selection saved.");};
+for(const [control,mode] of [["trial-enable","enabled"],["trial-pause","paused"],["trial-disable","disabled"]]){
+ $(control).onclick=()=>act(()=>api("/api/trial/mode","PUT",{mode}));
+}
+$("trial-continue").onclick=()=>act(()=>api("/api/trial/continue","POST"),"Continuing verification.");
+$("trial-notifications").onchange=()=>{$("trial-notifications").dataset.dirty="yes";};
+$("trial-notifications").onsubmit=e=>{e.preventDefault();act(async()=>{
+ const form=$("trial-notifications");
+ await api("/api/trial/notifications","PUT",{desktop_events:new FormData(form).getAll("event")});
+ delete form.dataset.dirty;
+},"Notification settings saved.");};
 refresh().catch(e=>show(e.message,true));
 setInterval(()=>{if(!busy)refresh().catch(e=>show(e.message,true));},15000);

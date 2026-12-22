@@ -1,6 +1,6 @@
-# NextFit v0.1.2 — personal Maple Ridge fitness planner
+# NextFit — personal Maple Ridge fitness planner
 
-A local, single-user assistant for discovering public fitness classes, following recurring classes, and calculating their registration openings exactly 50 elapsed hours before the start. This branch builds Phase 2 on the validated `v0.1.2` baseline. The dashboard continues to create manual reminders for public occurrences and simulated outcomes for demo classes. Live PerfectMind submission is available only through the explicitly approved first supervised test. Unattended booking remains disabled.
+A local, single-user assistant for discovering public fitness classes, following recurring classes, and calculating their registration openings exactly 50 elapsed hours before the start. Phase 3 preserves the validated Phase 2 `v0.2.0` baseline. The dashboard creates manual reminders and simulated outcomes for demo classes. The one-occurrence controlled booking trial starts disabled and requires separate approval for its selected rule.
 
 ## Quick start on Ubuntu ThinkPad
 
@@ -96,11 +96,15 @@ python -m nextfit.booking_cli --browser firefox inspect OCCURRENCE_ID --diagnost
 
 Log in directly in the selected browser and type `SAVE` in the terminal once the signed-in account is visible. Firefox is the booking default. Pass `--browser chromium` before the command or set `NEXTFIT_BOOKING_BROWSER=chromium` to use Chromium. Each engine has separate saved state. Use `inspect --fresh` for a clean, unsaved comparison. Before checkout, check account history and choose an unbooked occurrence. At the final review, stop before the registration control.
 
-The booking engine supports explicit dry runs, one owner-approved final action, and read-only reconciliation. Its Maple Ridge adapter verifies the signed-in checkout, order confirmation and account schedule. The dashboard has no submission control or unattended booking worker.
+The booking engine supports explicit dry runs, one owner-approved supervised final action, and read-only reconciliation. Its Maple Ridge adapter verifies the signed-in checkout, order confirmation and account schedule.
 
 See [the Phase 2 runbook](docs/PHASE_2_RUNBOOK.md) for local data handling, the walkthrough, and the criteria for enabling supervised and unattended operation.
 
 See [the checkout security policy](docs/SECURITY.md) for the zero-amount exception and audit fields.
+
+## Phase 3 controlled trial
+
+On the ThinkPad, use **Overview → Booking trial** to save one real recurring rule as a draft, inspect its next opening and enable, pause or disable the trial. The dashboard shows scheduler health and the local Activity outcome. Desktop alerts are optional per event. Live execution requires an approved rule, verified supervised outcome, configured account and saved Firefox session. See [the Phase 3 runbook](docs/PHASE_3_RUNBOOK.md) for activation and restart recovery.
 
 ## v0.1.1 change
 

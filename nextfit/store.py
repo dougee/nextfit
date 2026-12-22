@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 from .calendar import TZ, UTC, opening, stamp, clean, fitness_facility
-from .booking_store import BOOKING_SCHEMA
+from .booking_store import BOOKING_SCHEMA, TRIAL_SCHEMA
 
 RULES_SCHEMA = """CREATE TABLE IF NOT EXISTS rules (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL,
@@ -52,6 +52,8 @@ class Store:
                 db.execute("ALTER TABLE booking_attempts ADD COLUMN course TEXT NOT NULL DEFAULT ''")
                 db.execute("""UPDATE booking_attempts SET course=COALESCE(
                               (SELECT course FROM classes WHERE classes.id=booking_attempts.class_id), '')""")
+            db.execute(TRIAL_SCHEMA)
+            db.execute("INSERT OR IGNORE INTO booking_trial(id) VALUES (1)")
 
     @contextmanager
     def connection(self, write=False):
@@ -98,7 +100,7 @@ class Store:
             db.execute("UPDATE settings SET sync_status=? WHERE id=1",(detail,))
             self.event(db,"discovery_error",detail)
 
-    def follow(self, class_id, *, location_scope="room"):
+    def follow(self, class_id, *, location_scope="room", enabled=True):
         if location_scope not in {"room", "facility"}:
             raise ValueError("Choose an exact location or a facility")
         with self.connection(True) as db:
@@ -110,11 +112,14 @@ class Store:
                 location = fitness_facility(location) if c["source"] == "perfectmind" else None
                 if location is None:
                     raise ValueError("A recognized PerfectMind facility is required")
-            db.execute("""INSERT INTO rules(name, location, weekday, local_time, source, location_scope)
-                          VALUES (?, ?, ?, ?, ?, ?)
-                          ON CONFLICT(name, location, weekday, local_time, source, location_scope) DO UPDATE SET enabled=1""",
-                       (c["name"], location, local.weekday(), local.strftime("%H:%M"), c["source"], location_scope))
-            self.event(db,"rule",f"Following {c['name']} on {local.strftime('%A %H:%M')}")
+            rule = db.execute("""INSERT INTO rules(name, location, weekday, local_time, source, location_scope, enabled)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(name, location, weekday, local_time, source, location_scope)
+                          DO UPDATE SET enabled=MAX(rules.enabled, excluded.enabled) RETURNING id,enabled""",
+                       (c["name"], location, local.weekday(), local.strftime("%H:%M"), c["source"], location_scope, int(enabled))).fetchone()
+            action = "Following" if rule["enabled"] else "Prepared disabled rule for"
+            self.event(db,"rule",f"{action} {c['name']} on {local.strftime('%A %H:%M')}")
+            return rule["id"]
     
     def toggle_rule(self, rid, enabled):
         with self.connection(True) as db:
@@ -201,13 +206,15 @@ class Store:
             events=[dict(r) for r in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 30")]
             booking_history = [dict(row) for row in db.execute(
                 """SELECT a.id AS attempt_id, a.class_id, a.name, a.location, a.start, a.status, a.detail, a.at,
-                          a.reference, a.lease_until, a.mode, 'perfectmind' AS source,
+                          a.reference, a.lease_until, CASE WHEN t.attempt_id IS NULL THEN a.mode ELSE 'trial' END AS mode,
+                          'perfectmind' AS source,
                           COALESCE(f.displayed, r.displayed) AS checkout_amount,
                           COALESCE(f.currency_code_displayed, r.currency_code_displayed) AS currency_code_displayed,
                           COALESCE(f.stage, r.stage) AS checkout_amount_stage,
                           COALESCE(fm.membership_type, rm.membership_type) AS membership_type,
                           COALESCE(fm.stage, rm.stage) AS membership_check_stage
                    FROM booking_attempts a
+                   LEFT JOIN booking_trial t ON t.attempt_id=a.id
                    LEFT JOIN booking_checkout_amounts f ON f.attempt_id=a.id AND f.stage='final'
                    LEFT JOIN booking_checkout_amounts r ON r.attempt_id=a.id AND r.stage='review'
                    LEFT JOIN booking_membership_checks fm ON fm.attempt_id=a.id AND fm.stage='final'

@@ -9,6 +9,8 @@ from uuid import uuid4
 from .calendar import BASE, LANDING_PATH, TZ, WIDGET, fitness_facility, opening, stamp
 
 
+TRIAL_START_GRACE = timedelta(minutes=2)
+
 BOOKING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS booking_attempts (
     id TEXT PRIMARY KEY,
@@ -58,6 +60,26 @@ CREATE TABLE IF NOT EXISTS booking_activity_baselines (
 );
 """
 
+TRIAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS booking_trial (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    rule_id INTEGER REFERENCES rules(id),
+    mode TEXT NOT NULL DEFAULT 'disabled' CHECK(mode IN ('disabled','enabled','paused')),
+    phase TEXT NOT NULL DEFAULT 'draft' CHECK(phase IN ('draft','scheduled','running','finished')),
+    class_id TEXT REFERENCES classes(id),
+    opens_at TEXT,
+    starts_at TEXT,
+    run_id TEXT,
+    claimed_at TEXT,
+    attempt_id TEXT UNIQUE REFERENCES booking_attempts(id),
+    intervention TEXT CHECK(intervention IS NULL OR intervention IN ('waiting','ready')),
+    last_tick TEXT,
+    outcome TEXT,
+    detail TEXT,
+    desktop_events TEXT NOT NULL DEFAULT '[]'
+)
+"""
+
 DETAILS = {
     "preparing": "Authenticated preflight started.",
     "review": "Authenticated review verified for one participant and an exact zero checkout total.",
@@ -105,6 +127,20 @@ class BookingError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class TrialAuthorization:
+    run_id: str
+    rule_id: int
+
+
+def supervised_confirmed(db):
+    return db.execute(
+        """SELECT 1 FROM booking_attempts a JOIN booking_order_confirmations c ON c.attempt_id=a.id
+           WHERE a.mode='supervised' AND a.status='confirmed'
+             AND NOT EXISTS (SELECT 1 FROM booking_trial t WHERE t.attempt_id=a.id) LIMIT 1""",
+    ).fetchone() is not None
+
+
+@dataclass(frozen=True)
 class Occurrence:
     class_id: str
     name: str
@@ -148,10 +184,11 @@ class Occurrence:
 
 
 class BookingLedger:
-    def __init__(self, store, clock, account_binding=None):
+    def __init__(self, store, clock, account_binding=None, *, trial=None):
         self.store = store
         self.clock = clock
         self.account_binding = account_binding
+        self.trial = trial
 
     def _check_account(self, db, *, initialize=False, allow_unbound=False):
         account = db.execute("SELECT binding FROM booking_account WHERE id=1").fetchone()
@@ -212,7 +249,26 @@ class BookingLedger:
         with self.store.connection(True) as db:
             self._recover(db, self.clock())
 
+    def _check_trial(self, db, target, clock, attempt_id=None):
+        trial = db.execute("SELECT * FROM booking_trial WHERE id=1").fetchone()
+        grant = self.trial
+        if (grant is None or trial["run_id"] != grant.run_id or trial["rule_id"] != grant.rule_id
+                or trial["mode"] != "enabled" or trial["phase"] != "running"
+                or trial["class_id"] != target.class_id or trial["starts_at"] != target.start
+                or trial["opens_at"] != stamp(opening(datetime.fromisoformat(target.start)))
+                or trial["attempt_id"] != attempt_id or not supervised_confirmed(db)):
+            raise BookingError("policy")
+        if attempt_id is None and clock > datetime.fromisoformat(trial["opens_at"]) + TRIAL_START_GRACE:
+            raise BookingError("policy")
+        rule = db.execute("SELECT * FROM rules WHERE id=?", (grant.rule_id,)).fetchone()
+        candidate = db.execute("SELECT * FROM classes WHERE id=?", (target.class_id,)).fetchone()
+        if rule is None or candidate is None or not self.store.matches(candidate, rule):
+            raise BookingError("policy")
+        self._check_account(db)
+
     def claim(self, class_id, mode):
+        if mode not in {"dry_run", "supervised", "trial"} or (mode == "trial") != (self.trial is not None):
+            raise BookingError("policy")
         self.recover()
         with self.store.connection(True) as db:
             clock = self.clock()
@@ -226,9 +282,12 @@ class BookingLedger:
             ).fetchone():
                 raise LedgerConflict("This occurrence already has a verified registration.")
             if mode == "supervised" and db.execute(
-                "SELECT 1 FROM booking_attempts WHERE mode='supervised' AND status='confirmed'"
+                """SELECT 1 FROM booking_attempts a WHERE a.mode='supervised' AND a.status='confirmed'
+                   AND NOT EXISTS (SELECT 1 FROM booking_trial t WHERE t.attempt_id=a.id) LIMIT 1""",
             ).fetchone():
                 raise LedgerConflict("The first supervised registration is already complete.")
+            if mode != "trial" and db.execute("SELECT 1 FROM booking_trial WHERE phase='running'").fetchone():
+                raise LedgerConflict("The controlled trial already holds the booking slot.")
             if db.execute(
                 """SELECT 1 FROM booking_attempts WHERE at>? AND
                    (status='interrupted' OR (status='blocked' AND detail=?))""",
@@ -236,16 +295,21 @@ class BookingLedger:
             ).fetchone():
                 raise LedgerConflict("Wait one minute before another preflight.")
             target = self._eligible(db, class_id, clock)
-            self._check_account(db, allow_unbound=True)
+            if mode == "trial":
+                self._check_trial(db, target, clock)
+            else:
+                self._check_account(db, allow_unbound=True)
             attempt_id = uuid4().hex
             db.execute(
                 """INSERT INTO booking_attempts
                    (id,class_id,name,location,start,end,url,mode,status,detail,created_at,at,lease_until,room_required,course)
                    VALUES (?,?,?,?,?,?,?,?,'preparing',?,?,?,?,?,?)""",
                 (attempt_id, class_id, target.name, target.location, target.start, target.end, target.url,
-                 mode, DETAILS["preparing"], stamp(clock), stamp(clock), stamp(clock + timedelta(minutes=5)),
+                 "supervised" if mode == "trial" else mode, DETAILS["preparing"], stamp(clock), stamp(clock), stamp(clock + timedelta(minutes=5)),
                  target.room_required, target.course),
             )
+            if mode == "trial":
+                db.execute("UPDATE booking_trial SET attempt_id=? WHERE id=1", (attempt_id,))
             self.store.event(db, "booking_preparing", f"{DETAILS['preparing']} Attempt {attempt_id}.", clock)
         return attempt_id, target
 
@@ -309,6 +373,11 @@ class BookingLedger:
             if target != self._eligible(db, attempt["class_id"], clock):
                 raise BookingError("policy")
             self._check_account(db)
+            trial_attempt = db.execute("SELECT 1 FROM booking_trial WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if self.trial is not None or trial_attempt:
+                self._check_trial(db, target, clock, attempt_id)
+                if activity_baseline is None:
+                    raise BookingError("history_pending")
             if activity_baseline is not None:
                 db.execute("INSERT INTO booking_activity_baselines VALUES(?,?)", (attempt_id, json.dumps(activity_baseline)))
             self._transition(db, attempt, "submitting", "submitting")

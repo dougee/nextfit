@@ -126,7 +126,9 @@ def safe_reference(value):
 
 
 def run_booking(ledger, portal, account, class_id, *, approve=None, activity_baseline=None):
-    mode = "dry_run" if approve is None else "supervised"
+    if ledger.trial is not None and approve is not None:
+        raise BookingError("policy")
+    mode = "trial" if ledger.trial is not None else ("dry_run" if approve is None else "supervised")
     attempt, target = ledger.claim(class_id, mode)
 
     def outcome(status, code=None, reference=None):
@@ -161,7 +163,7 @@ def run_booking(ledger, portal, account, class_id, *, approve=None, activity_bas
         if final_kind != membership_kind or final_review.membership_evidence != review.membership_evidence:
             raise BookingError("membership")
         ledger.record_membership_check(attempt, "final", final_kind)
-        if approve is None:
+        if mode == "dry_run":
             if ledger.eligible(class_id) != target:
                 raise BookingError("policy")
             return outcome("dry_run")

@@ -12,6 +12,7 @@ from .perfectmind_session import same_origin
 
 
 PAGER = re.compile(r"1\s*-\s*([0-9]+)\s+of\s+([0-9]+)\s+items?", re.I)
+UNCERTAIN_STATUS = re.compile(r"\b(?:waitlisted|wait\s*list|pending|cancelled|canceled)\b", re.I)
 
 
 @dataclass(frozen=True, repr=False)
@@ -149,6 +150,8 @@ def read_current_activities(page, *, expected_account=None):
         if len(cells) != 6:
             raise BookingError("checkout")
         title, day, span = (clean(cell.inner_text()) for cell in cells[:3])
+        if any(UNCERTAIN_STATUS.search(cell.inner_text()) for cell in cells[4:]):
+            raise BookingError("history_pending")
         try:
             begins, ends = (datetime.strptime(value.upper(), "%I:%M %p").time() for value in span.split(" - "))
             activity = ScheduledActivity(title.casefold(), portal_date(day), begins, ends)
