@@ -1,6 +1,6 @@
 # NextFit v0.1.2 — personal Maple Ridge fitness planner
 
-A local, single-user assistant for discovering public fitness classes, following recurring classes, and calculating their registration openings exactly 50 elapsed hours before the start. This branch builds Phase 2 on the validated `v0.1.2` baseline. The dashboard continues to create manual reminders for public occurrences and simulated outcomes for demo classes. **Live PerfectMind submission is disabled pending an authenticated walkthrough.**
+A local, single-user assistant for discovering public fitness classes, following recurring classes, and calculating their registration openings exactly 50 elapsed hours before the start. This branch builds Phase 2 on the validated `v0.1.2` baseline. The dashboard continues to create manual reminders for public occurrences and simulated outcomes for demo classes. Live PerfectMind submission is available only through the explicitly approved first supervised test. Unattended booking remains disabled.
 
 ## Quick start on Ubuntu ThinkPad
 
@@ -96,7 +96,7 @@ python -m nextfit.booking_cli --browser firefox inspect OCCURRENCE_ID --diagnost
 
 Log in directly in the selected browser and type `SAVE` in the terminal once the signed-in account is visible. Firefox is the booking default. Pass `--browser chromium` before the command or set `NEXTFIT_BOOKING_BROWSER=chromium` to use Chromium. Each engine has separate saved state. Use `inspect --fresh` for a clean, unsaved comparison. Before checkout, check account history and choose an unbooked occurrence. At the final review, stop before the registration control.
 
-The booking engine supports explicit dry runs, one owner-approved final action, and history-only reconciliation. The real portal binding is disabled until the signed-in checkout and registration history UI are verified locally. The dashboard has no submission control or unattended booking worker.
+The booking engine supports explicit dry runs, one owner-approved final action, and read-only reconciliation. Its Maple Ridge adapter verifies the signed-in checkout, order confirmation and account schedule. The dashboard has no submission control or unattended booking worker.
 
 See [the Phase 2 runbook](docs/PHASE_2_RUNBOOK.md) for local data handling, the walkthrough, and the criteria for enabling supervised and unattended operation.
 

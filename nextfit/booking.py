@@ -125,7 +125,7 @@ def safe_reference(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9-]{1,32}", value) else None
 
 
-def run_booking(ledger, portal, account, class_id, *, approve=None):
+def run_booking(ledger, portal, account, class_id, *, approve=None, activity_baseline=None):
     mode = "dry_run" if approve is None else "supervised"
     attempt, target = ledger.claim(class_id, mode)
 
@@ -165,7 +165,7 @@ def run_booking(ledger, portal, account, class_id, *, approve=None):
             if ledger.eligible(class_id) != target:
                 raise BookingError("policy")
             return outcome("dry_run")
-        ledger.begin_submission(attempt, target)
+        ledger.begin_submission(attempt, target, activity_baseline=activity_baseline() if activity_baseline else None)
     except BookingError as error:
         return outcome("blocked", error.code)
     except PlaywrightError:
@@ -191,15 +191,20 @@ def run_booking(ledger, portal, account, class_id, *, approve=None):
     return Outcome(attempt, status, DETAILS[code])
 
 
-def reconcile(ledger, portal, account, attempt):
+def reconcile(ledger, portal, account, attempt, *, inspect_confirmation=False):
     target = ledger.uncertain(attempt)
     target.check_url()
+    receipt = ledger.order_confirmation(attempt)
     try:
+        if receipt is None and inspect_confirmation:
+            observed = portal.order_confirmation(target, account)
+            if observed is not None:
+                ledger.record_order_confirmation(attempt, safe_reference(observed.reference), reconciliation=True)
+                receipt = ledger.order_confirmation(attempt)
         history = portal.history(target, account)
     except (BookingError, PlaywrightError):
         ledger.set_status(attempt, {"unknown"}, "unknown", "history_blocked")
         return Outcome(attempt, "unknown", DETAILS["history_blocked"])
-    receipt = ledger.order_confirmation(attempt)
     reference = safe_reference(history.reference)
     verified = (receipt is not None or reference is not None) and confirmed_in_history(
         history, receipt["reference"] if receipt is not None else None,

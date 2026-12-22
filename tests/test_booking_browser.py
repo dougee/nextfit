@@ -12,7 +12,8 @@ from playwright.sync_api import Error as PlaywrightError, sync_playwright
 from nextfit.booking import run_booking
 from nextfit.booking_store import BookingError, BookingLedger
 from nextfit.calendar import BASE, EXTRACT, parse_rows
-from nextfit.maple_ridge_account import inspect_account_controls
+from nextfit.maple_ridge_account import has_new_scheduled_activity, inspect_account_controls, read_current_activities
+from nextfit.maple_ridge_confirmation import verify_confirmation
 from nextfit.maple_ridge_landing import verify_landing
 from nextfit.maple_ridge_registration import verify_membership_fee_step, verify_participant_step
 from nextfit.maple_ridge_review import inspect_review_controls, verify_store_item
@@ -470,6 +471,34 @@ class BrowserContract:
         self.page.locator(".k-pager-info").evaluate("(node) => node.textContent = '1 - 1 of 2 items'")
         with self.assertRaises(BookingError):
             inspect_account_controls(self.page, TARGET)
+
+    def test_observed_confirmation_requires_exact_success_and_one_new_activity(self):
+        fixtures = Path(__file__).parent / "fixtures"
+        profile = BASE + "/fixture/observed-profile"
+        order = BASE + "/fixture/observed-order"
+        schedule = (fixtures / "maple_ridge_schedule_list.html").read_text()
+        addition = (fixtures / "maple_ridge_schedule_added_activity.html").read_text()
+        confirmation = (fixtures / "maple_ridge_order_confirmation.html").read_text()
+        self.page.route(profile, lambda route: route.fulfill(body=schedule, content_type="text/html"))
+        self.page.route(order, lambda route: route.fulfill(body=confirmation, content_type="text/html"))
+        self.page.goto(profile)
+        before = read_current_activities(self.page, expected_account=ACCOUNT.account)
+        self.assertFalse(has_new_scheduled_activity(before, before, TARGET))
+
+        self.page.goto(order)
+        self.assertIsNone(verify_confirmation(self.page, TARGET, ACCOUNT.participant).reference)
+        with self.assertRaises(BookingError):
+            verify_confirmation(self.page, TARGET, "Unexpected participant")
+        self.page.locator(".bm-course-primary-inner h1").evaluate("node => node.textContent = 'Pending'")
+        with self.assertRaises(BookingError):
+            verify_confirmation(self.page, TARGET, ACCOUNT.participant)
+
+        self.page.goto(profile)
+        self.page.locator("tbody").evaluate("(node, html) => node.insertAdjacentHTML('beforeend', html)", addition)
+        self.page.locator(".k-pager-info").evaluate("node => node.textContent = '1 - 2 of 2 items'")
+        after = read_current_activities(self.page, expected_account=ACCOUNT.account)
+        self.assertTrue(has_new_scheduled_activity(before, after, TARGET))
+        self.assertFalse(has_new_scheduled_activity(after, after, TARGET))
 
     def test_observed_live_participant_and_membership_fee_steps(self):
         markup = (Path(__file__).parent / "fixtures" / "maple_ridge_participant_fee_steps.html").read_text()

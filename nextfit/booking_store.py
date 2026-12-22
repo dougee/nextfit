@@ -1,6 +1,7 @@
 """Durable booking attempts, independent of Phase 1 reminder/demo records."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import json
 import re
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -21,7 +22,8 @@ CREATE TABLE IF NOT EXISTS booking_attempts (
     at TEXT NOT NULL,
     lease_until TEXT NOT NULL,
     reference TEXT,
-    room_required INTEGER NOT NULL DEFAULT 1 CHECK(room_required IN (0, 1))
+    room_required INTEGER NOT NULL DEFAULT 1 CHECK(room_required IN (0, 1)),
+    course TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS booking_submission_once ON booking_attempts(class_id)
     WHERE status IN ('submitting', 'unknown', 'confirmed', 'duplicate');
@@ -49,6 +51,10 @@ CREATE TABLE IF NOT EXISTS booking_order_confirmations (
     attempt_id TEXT PRIMARY KEY REFERENCES booking_attempts(id),
     reference TEXT,
     observed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS booking_activity_baselines (
+    attempt_id TEXT PRIMARY KEY REFERENCES booking_attempts(id),
+    fingerprints TEXT NOT NULL
 );
 """
 
@@ -107,12 +113,14 @@ class Occurrence:
     end: str
     url: str
     room_required: bool = True
+    course: str = ""
 
     @classmethod
     def from_row(cls, row, id_column="class_id", *, room_required=None):
         if room_required is None:
             room_required = bool(row["room_required"]) if "room_required" in row.keys() else True
-        return cls(row[id_column], row["name"], row["location"], row["start"], row["end"], row["url"], room_required)
+        course = row["course"] if "course" in row.keys() else ""
+        return cls(row[id_column], row["name"], row["location"], row["start"], row["end"], row["url"], room_required, course)
 
     @property
     def verified_location(self):
@@ -171,6 +179,10 @@ class BookingLedger:
         if (settings["paused"] or self.store.holiday(c, settings) or self.store.stale(c, settings, clock)
                 or not opening(start) <= clock < start or not scopes):
             raise BookingError("policy")
+        if db.execute("""SELECT 1 FROM classes WHERE id<>? AND source='perfectmind' AND seen=?
+                         AND start=? AND name=? COLLATE NOCASE LIMIT 1""",
+                      (class_id, c["seen"], c["start"], c["name"])).fetchone():
+            raise BookingError("occurrence")
         target = Occurrence.from_row(c, "id", room_required="room" in scopes)
         target.check_url()
         return target
@@ -228,10 +240,11 @@ class BookingLedger:
             attempt_id = uuid4().hex
             db.execute(
                 """INSERT INTO booking_attempts
-                   (id,class_id,name,location,start,end,url,mode,status,detail,created_at,at,lease_until,room_required)
-                   VALUES (?,?,?,?,?,?,?,?,'preparing',?,?,?,?,?)""",
+                   (id,class_id,name,location,start,end,url,mode,status,detail,created_at,at,lease_until,room_required,course)
+                   VALUES (?,?,?,?,?,?,?,?,'preparing',?,?,?,?,?,?)""",
                 (attempt_id, class_id, target.name, target.location, target.start, target.end, target.url,
-                 mode, DETAILS["preparing"], stamp(clock), stamp(clock), stamp(clock + timedelta(minutes=5)), target.room_required),
+                 mode, DETAILS["preparing"], stamp(clock), stamp(clock), stamp(clock + timedelta(minutes=5)),
+                 target.room_required, target.course),
             )
             self.store.event(db, "booking_preparing", f"{DETAILS['preparing']} Attempt {attempt_id}.", clock)
         return attempt_id, target
@@ -262,12 +275,13 @@ class BookingLedger:
                 (attempt_id, stage, membership_type, stamp(self.clock())),
             )
 
-    def record_order_confirmation(self, attempt_id, reference):
+    def record_order_confirmation(self, attempt_id, reference, *, reconciliation=False):
+        state = "unknown" if reconciliation else "submitting"
         with self.store.connection(True) as db:
             recorded = db.execute(
                 """INSERT INTO booking_order_confirmations(attempt_id, reference, observed_at)
-                   SELECT id, ?, ? FROM booking_attempts WHERE id=? AND status='submitting'""",
-                (reference, stamp(self.clock()), attempt_id),
+                   SELECT id, ?, ? FROM booking_attempts WHERE id=? AND status=?""",
+                (reference, stamp(self.clock()), attempt_id, state),
             )
             if recorded.rowcount != 1:
                 raise LedgerConflict("The booking attempt no longer owns this confirmation.")
@@ -278,7 +292,14 @@ class BookingLedger:
                 "SELECT reference FROM booking_order_confirmations WHERE attempt_id=?", (attempt_id,),
             ).fetchone()
 
-    def begin_submission(self, attempt_id, target):
+    def activity_baseline(self, attempt_id):
+        with self.store.connection() as db:
+            row = db.execute("SELECT fingerprints FROM booking_activity_baselines WHERE attempt_id=?", (attempt_id,)).fetchone()
+        if row is not None:
+            return tuple(json.loads(row["fingerprints"]))
+        return None
+
+    def begin_submission(self, attempt_id, target, *, activity_baseline=None):
         with self.store.connection(True) as db:
             attempt = db.execute("SELECT * FROM booking_attempts WHERE id=?", (attempt_id,)).fetchone()
             clock = self.clock()
@@ -288,6 +309,8 @@ class BookingLedger:
             if target != self._eligible(db, attempt["class_id"], clock):
                 raise BookingError("policy")
             self._check_account(db)
+            if activity_baseline is not None:
+                db.execute("INSERT INTO booking_activity_baselines VALUES(?,?)", (attempt_id, json.dumps(activity_baseline)))
             self._transition(db, attempt, "submitting", "submitting")
 
     def uncertain(self, attempt_id):

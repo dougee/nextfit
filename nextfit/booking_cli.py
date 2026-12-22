@@ -14,9 +14,9 @@ from .booking import Account, reconcile, run_booking
 from .booking_store import DETAILS, RECAPTCHA_BOOKING_ERRORS, BookingError, BookingLedger, LedgerConflict
 from .calendar import CALENDAR, TZ
 from .maple_ridge_account import inspect_account_controls
+from .maple_ridge_booking import MapleRidgeBooking, profile_link
 from .maple_ridge_landing import verify_landing
 from .maple_ridge_review import inspect_review_controls
-from .perfectmind_booking import MAPLE_RIDGE_WORKFLOW, PlaywrightBooking
 from .perfectmind_session import (
     BROWSER_ENGINES, DEFAULT_BROWSER, BrowserDiagnostics, LocalSession, SessionError,
     ask_in_terminal, headed_page, walkthrough,
@@ -47,11 +47,11 @@ def arguments(argv):
         command = commands.add_parser(name)
         command.add_argument("occurrence")
         command.add_argument("--notify-desktop", action="store_true", help="send the outcome to this desktop")
-        if name == "dry-run":
-            command.add_argument("--manual-login", action="store_true", help="sign in manually in a fresh, unsaved browser")
+        command.add_argument("--manual-login", action="store_true", help="sign in manually in a fresh, unsaved browser")
     recover = commands.add_parser("reconcile", help="check history for an uncertain attempt without submitting")
     recover.add_argument("attempt")
     recover.add_argument("--notify-desktop", action="store_true", help="send the outcome to this desktop")
+    recover.add_argument("--manual-login", action="store_true", help="sign in manually in a fresh, unsaved browser")
     args = parser.parse_args(argv)
     args.browser = args.browser or os.environ.get("NEXTFIT_BOOKING_BROWSER", DEFAULT_BROWSER)
     if args.browser not in BROWSER_ENGINES:
@@ -59,14 +59,19 @@ def arguments(argv):
     return args
 
 
-def approve(page, target):
+def approve(page, target, account):
     from datetime import datetime
 
     start = datetime.fromisoformat(target.start).astimezone(TZ).strftime("%a %b %d %Y, %H:%M")
+    end = datetime.fromisoformat(target.end).astimezone(TZ).strftime("%H:%M")
     page.bring_to_front()
+    review = inspect_review_controls(page)
+    if not review.amount.approved_zero or not review.payment_clear:
+        raise BookingError("payment" if review.amount.approved_zero else "price")
     answer = ask_in_terminal(
-        page, f"Review {target.name} at {target.location}, {start} Vancouver time, in the browser. "
-        "If the final amount is exactly zero and the class, participant and pass are correct, "
+        page, f"Review {target.name} for {account.participant} at {target.verified_location}, "
+        f"{start}–{end} Vancouver time. The exact final total is {review.amount.displayed}. "
+        "If you approve submitting this one order, "
         "type BOOK here within two minutes. Press Enter to decline.",
         timeout=120,
     )
@@ -108,8 +113,6 @@ def check_manual_review(page, diagnostics):
 
 
 def run(args):
-    if args.command in {"dry-run", "supervise", "reconcile"} and MAPLE_RIDGE_WORKFLOW is None:
-        raise SessionError("Live checkout and registration-history selector validation is incomplete.")
     if args.command in {"candidates", "inspect", "dry-run", "supervise", "reconcile"}:
         if args.command != "inspect" or args.occurrence:
             store = Store(os.getenv("NEXTFIT_DB", "data/nextfit.db"))
@@ -168,7 +171,7 @@ def run(args):
                 diagnostics.report(args.browser)
     else:
         with session.exclusive():
-            manual = args.command == "dry-run" and args.manual_login
+            manual = args.manual_login
             state = None if manual else session.load_state(args.browser)
             if state is None and not manual:
                 raise SessionError("Open the local login command before running an authenticated booking check.")
@@ -177,23 +180,33 @@ def run(args):
                 raise SessionError("Run configure-account locally to enter the expected account labels.")
             account = Account.from_config(config)
             identity = json.dumps([account.account, account.participant], ensure_ascii=False).encode()
-            binding = hmac.digest(session.account_key(), identity, "sha256").hex()
+            key = session.account_key()
+            binding = hmac.digest(key, identity, "sha256").hex()
+            activity_key = hmac.digest(key, b"nextfit-activity-baseline", "sha256")
             ledger = BookingLedger(store, now, binding)
             with headed_page(state, engine=args.browser) as page:
+                page.goto(CALENDAR)
                 if manual:
-                    page.goto(CALENDAR)
                     if ask_in_terminal(page, "Sign in manually. Type CONTINUE here once the correct account is visible.") != "CONTINUE":
-                        raise SessionError("The dry run ended before manual sign-in was confirmed.")
-                portal = PlaywrightBooking(page, MAPLE_RIDGE_WORKFLOW)
+                        raise SessionError("The session ended before manual sign-in was confirmed.")
+                baseline = ledger.activity_baseline(args.attempt) if args.command == "reconcile" else None
+                portal = MapleRidgeBooking(page, profile_link(page), now, activity_key, baseline=baseline,
+                    manual_check=lambda: ask_in_terminal(page, "Complete reCAPTCHA yourself, then type CHECK to verify the screen. No order will be retried.", timeout=None) == "CHECK")
                 if args.command == "reconcile":
                     result = reconcile(ledger, portal, account, args.attempt)
                 else:
-                    confirm = (lambda target: approve(page, target)) if args.command == "supervise" else None
-                    result = run_booking(ledger, portal, account, args.occurrence, approve=confirm)
+                    confirm = (lambda target: approve(page, target, account)) if args.command == "supervise" else None
+                    result = run_booking(ledger, portal, account, args.occurrence, approve=confirm,
+                                         activity_baseline=portal.activity_baseline)
+                while args.command == "supervise" and result.status == "unknown":
+                    print(f"{result.attempt_id} | {result.status} | {result.detail}", flush=True)
+                    if ask_in_terminal(page, "Type CHECK to read the open confirmation and account schedule, or press Enter to end this review.", timeout=None) != "CHECK":
+                        return 1
+                    result = reconcile(ledger, portal, account, result.attempt_id, inspect_confirmation=True)
                 print(f"{result.attempt_id} | {result.status} | {result.detail}")
                 if args.notify_desktop:
                     notify_desktop(result)
-                if any(result.detail == DETAILS[code] for code in RECAPTCHA_BOOKING_ERRORS):
+                if args.command == "supervise" or any(result.detail == DETAILS[code] for code in RECAPTCHA_BOOKING_ERRORS):
                     ask_in_terminal(page, "The browser is open for review. Press Enter when you want to close it.", timeout=None)
                 return 0 if result.status in {"confirmed", "duplicate", "dry_run"} else 1
     return 0

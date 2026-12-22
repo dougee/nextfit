@@ -45,8 +45,13 @@ class Store:
                 db.execute("""INSERT INTO rules(id,name,location,weekday,local_time,enabled,source)
                               SELECT id,name,location,weekday,local_time,enabled,source FROM rules_previous""")
                 db.execute("DROP TABLE rules_previous")
-            if "room_required" not in {column["name"] for column in db.execute("PRAGMA table_info(booking_attempts)")}:
+            attempt_columns = {column["name"] for column in db.execute("PRAGMA table_info(booking_attempts)")}
+            if "room_required" not in attempt_columns:
                 db.execute("ALTER TABLE booking_attempts ADD COLUMN room_required INTEGER NOT NULL DEFAULT 1 CHECK(room_required IN (0, 1))")
+            if "course" not in attempt_columns:
+                db.execute("ALTER TABLE booking_attempts ADD COLUMN course TEXT NOT NULL DEFAULT ''")
+                db.execute("""UPDATE booking_attempts SET course=COALESCE(
+                              (SELECT course FROM classes WHERE classes.id=booking_attempts.class_id), '')""")
 
     @contextmanager
     def connection(self, write=False):

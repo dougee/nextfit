@@ -12,7 +12,7 @@ The live inspection verified the public occurrence landing controls and identifi
 | Account and history before checkout | Match the intended account and participant. Verify an active pass covering the activity, facility and class date. Check the booking window, current availability, enabled rule, and complete **Current & Future Activities** list for existing or ambiguous registrations. |
 | Participant and fee steps | The participant form must carry the original event and occurrence date and show one intended participant. Preserve the same class date and time in the membership-fee step and verify the zero membership fee. |
 | Final checkout | Require one item and one intended participant. The cart can omit the room if its canonical occurrence identifier, date and time match the already verified landing. A matching title or time alone cannot carry the room forward. Require the exact final zero amount, a verified no-payment state, no selected instrument or payment information, and no financial commitment. A recognized unselected payment option may remain visible. Recheck history before the final decision. |
-| Order and history after a separately approved submission | Combine an explicit successful order confirmation with an exact **Registered** entry for the same occurrence and participant. Compare like-for-like order references when shown. Cancelled, pending and waitlisted states do not establish success. An uncertain attempt blocks further submission until independently reconciled. |
+| Order and history after a separately approved submission | Combine the observed explicit confirmation with exactly one new matching activity in the same account's complete schedule. Compare like-for-like order references when shown. Cancelled, pending and waitlisted states do not establish success. An uncertain attempt blocks further submission until independently reconciled. |
 
 ## Inspect one eligible class
 
@@ -35,6 +35,14 @@ During the Firefox walkthrough, the selected occurrence's landing page showed th
 - After the owner's single manual submission, the store stayed on checkout and showed an error in `#checkout-errors`. No successful order confirmation appeared. The complete Current & Future Activities view contained two rows before and after, with zero matching entries and no additions or removals. Keep the outcome unverified and avoid a retry until independently reconciled.
 - For a future clean observation, a new row could corroborate explicit order success if the same participant's complete before and after snapshots show exactly one addition, the full class title, date, start and end time match, and the confirmation and checkout independently identify the same occurrence and participant. An unchanged or ambiguous schedule cannot establish success. This walkthrough did not validate that success path.
 
+### Validated manual checkpoint
+
+On December 22, 2026, the owner manually submitted **Group Spin**, December 23 at **9:30–10:30 a.m.** Vancouver time at **Maple Ridge Leisure Centre**. The verified store review showed `$0.00`, an eligible annual pass and no required or selected payment method. The reCAPTCHA frame loaded over HTTPS and the checkout request returned HTTP 200. The city-origin confirmation displayed **Thank you!**, a **Print Registration Confirmation** control, and one `.bm-cart-item-details` item with the exact class, date, time range and intended participant. The portal exposed no separately labelled order reference. The complete account schedule changed from four to five activities with a single exact new matching row. These observations are represented in synthetic fixtures containing fictional account labels.
+
+### First supervised automated registration
+
+On December 22, the owner selected the facility-level rule and separately approved one `$0.00` order for **Polar Express Spin** (#111178), December 24 at **9:00–9:45 a.m.** Vancouver time at **Maple Ridge Leisure Centre**. The adapter verified the sole participant, active annual membership, availability, no matching registration and no required or selected payment method. The final action ran once and returned HTTP 200. NextFit initially recorded the outcome as uncertain during the transition from checkout to confirmation. Read-only reconciliation verified the open confirmation and the single new matching activity, and the local ledger now records the attempt as confirmed. The confirmation exposed no labelled reference. The dashboard still has no unattended submission path.
+
 If an interactive reCAPTCHA challenge appears, complete the verification yourself in the open browser. At the local `--check-review` prompt, type `CHECK` to inspect the review again without placing an order. A reCAPTCHA service error blocks checkout and leaves the browser open until you end the inspection. Stop on waivers, consent prompts, required payment information or unexpected navigation. An available unselected payment option is compatible with a verified zero checkout.
 
 ## Compare browser behavior
@@ -49,7 +57,7 @@ To save a session, run `python -m nextfit.booking_cli --browser firefox login` a
 
 ## Run the supervised test after the binding is verified
 
-Store the observed UI binding in code using sanitized selectors and public labels only. Run `python -m nextfit.booking_cli configure-account` in a local terminal to enter the exact signed-in account and participant labels. The membership label is optional and helps choose among independently eligible passes. If the preference has expired, an eligible replacement can be used. The prompts hide the entered text and write the display labels to the private local `account.json` file with mode `0600`. Use one personal account per NextFit database.
+The adapter binds the observed city-origin confirmation and the same account's complete before and after activity lists. Run `python -m nextfit.booking_cli configure-account` in a local terminal to enter the exact signed-in account and participant labels. The current supervised binding covers the account holder booking for themself. The membership label is optional and helps choose among independently eligible passes. If the preference has expired, an eligible replacement can be used. The prompts hide the entered text and write the display labels to the private local `account.json` file with mode `0600`. Use one personal account per NextFit database.
 
 ```bash
 python -m nextfit.booking_cli dry-run OCCURRENCE_ID
@@ -64,7 +72,7 @@ If the outcome is uncertain, use the attempt ID from the terminal or **Activity*
 python -m nextfit.booking_cli reconcile ATTEMPT_ID
 ```
 
-Reconciliation reads registration history and compares it with any saved order evidence. An attempt with an uncertain result blocks further booking actions. If the immediate confirmation was lost, history must positively identify the exact registered occurrence, participant and an order reference. If the history remains inconclusive, review it manually with the portal and keep booking disabled. Select **Activity → Export confirmed classes** to download verified bookings. Add `--notify-desktop` to a booking command to send its outcome to the local desktop via `notify-send` when available.
+Reconciliation reads registration history and compares it with saved order evidence. The supervised adapter stores keyed fingerprints of the complete pre-submit schedule in the same transaction as the submission marker. The account history must contain exactly one new matching activity. The statusless schedule cannot reconcile a lost immediate confirmation by itself. An uncertain result blocks further booking actions. Select **Activity → Export confirmed classes** to download verified bookings. Add `--notify-desktop` to a booking command to send its outcome to the local desktop via `notify-send` when available.
 
 ## Local data and deployment
 

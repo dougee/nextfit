@@ -177,8 +177,32 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(result.status, "unknown")
         self.assertIn("Manual reCAPTCHA verification", result.detail)
         self.assertEqual(self.portal.clicks, 1)
+
+    def test_activity_baseline_is_durable_before_the_final_action(self):
+        def observe_submit_marker():
+            with self.store.connection() as db:
+                attempt = db.execute("SELECT id FROM booking_attempts WHERE status='submitting'").fetchone()
+            self.assertIsNotNone(attempt)
+            reopened = BookingLedger(Store(self.store.path), lambda: self.clock, "fixture-account-binding")
+            self.assertEqual(reopened.activity_baseline(attempt["id"]), ("synthetic-activity-fingerprint",))
+
+        self.portal.on_submit = observe_submit_marker
+        outcome = run_booking(self.ledger, self.portal, ACCOUNT, CLASS["id"], approve=lambda target: True,
+                              activity_baseline=lambda: ("synthetic-activity-fingerprint",))
+        self.assertEqual(outcome.status, "unknown")
         with self.assertRaises(LedgerConflict):
             self.book(lambda target: True)
+        self.assertEqual(self.portal.clicks, 1)
+
+    def test_reconciliation_can_verify_a_confirmation_left_open_without_clicking_again(self):
+        self.portal.on_submit = lambda: setattr(self.portal, "registered", HistoryMatch(HistoryStatus.REGISTERED))
+        with patch.object(self.portal, "order_confirmation", side_effect=BookingError("checkout")):
+            outcome = self.book(lambda target: True)
+        self.assertEqual(outcome.status, "unknown")
+        self.assertEqual(reconcile(self.ledger, self.portal, ACCOUNT, outcome.attempt_id).status, "unknown")
+        reconciled = reconcile(self.ledger, self.portal, ACCOUNT, outcome.attempt_id, inspect_confirmation=True)
+        self.assertEqual(reconciled.status, "confirmed")
+        self.assertIsNotNone(self.ledger.order_confirmation(outcome.attempt_id))
         self.assertEqual(self.portal.clicks, 1)
 
     def test_maple_ridge_dry_run_records_original_amount_and_currency_omission(self):
