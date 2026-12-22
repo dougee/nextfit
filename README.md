@@ -19,7 +19,7 @@ python -m nextfit.app
 Open **http://127.0.0.1:8765**. The app starts paused and stores preferences/history in `data/nextfit.db`. The public browser fetch is optional, user initiated by default. It needs network access to cityofmapleridge.perfectmind.com and the site's normal public resources.
 
 1. Open **Find classes → Refresh from PerfectMind**. This reads public calendar cards only. Pagination is bounded to four pages per refresh; it is not guaranteed to cover every listed class.
-2. Search for the class and select a **Location** (or All locations) and **Day** to narrow results. Rooms at the same recognized facility are grouped automatically for filtering. Exact room names still appear on class cards and are retained in rules. Click **Follow weekly** against a specific occurrence. It creates an exact rule for name, location, weekday and Vancouver start time. Follow another occurrence if you want another day.
+2. Search for the class and select a **Location** (or All locations) and **Day** to narrow results. For a live class at a recognized facility, choose **Follow this room weekly** or **Follow any room at this facility**. Both use the class name, weekday and Vancouver start time. Existing rules keep their exact locations. Click **Follow weekly** for demo classes or other exact locations. Follow another occurrence if you want another day.
 3. Open **Recurring classes** to review/disable rules.
 4. Open **Overview → Resume scheduler**. The **Location** filter under My upcoming classes changes only the displayed list, not your rules, counts or scheduler behaviour. The scheduler checks every 10 seconds, including after app restarts. A due real class is marked **Ready to register** with a direct portal link. No authenticated registration is made.
 5. To exercise the full simulated workflow, open **Settings → Load demo classes**, select **Follow weekly** on the first demo Pilates class, resume the scheduler and click **Check due classes now**. Demo classes represent independent dummy data and never contact PerfectMind. Fee, full-class and membership-failure examples are included.
@@ -71,7 +71,7 @@ python scripts/smoke_ui.py
 
 - The project owner validated Phase 1 discovery, location filtering and recurring scheduling on the Ubuntu ThinkPad.
 - A read-only refresh during Phase 2 returned 113 cards across the four expected public states. Public DOM fixture coverage checks that Closed cards and repeated course numbers on different dates preserve their distinct occurrence IDs.
-- Phase 2 tests exercise synthetic embedded checkout, session restoration, and registration history in Chromium and Firefox. The owner reached the live final review in Playwright Firefox and verified the intended participant, active monthly membership, class occurrence, and CAD $0.00 total. The walkthrough stopped before submission. The automated checkout and history selectors still require validation on the live portal.
+- Phase 2 tests exercise synthetic embedded checkout, session restoration, and registration history in Chromium and Firefox. The live Firefox inspection reached the final review and stopped before submission. Maple Ridge displays `$0.00` without a currency code. The owner approved this exact display for the verified Maple Ridge checkout only. The authenticated account, membership, occurrence, payment controls and registration history still govern whether an automated dry run can pass.
 - Docker build and Synology verification are pending.
 
 ## Important scheduling information
@@ -99,6 +99,8 @@ Log in directly in the selected browser and type `SAVE` in the terminal once the
 The booking engine supports explicit dry runs, one owner-approved final action, and history-only reconciliation. The real portal binding is disabled until the signed-in checkout and registration history UI are verified locally. The dashboard has no submission control or unattended booking worker.
 
 See [the Phase 2 runbook](docs/PHASE_2_RUNBOOK.md) for local data handling, the walkthrough, and the criteria for enabling supervised and unattended operation.
+
+See [the checkout security policy](docs/SECURITY.md) for the zero-amount exception and audit fields.
 
 ## v0.1.1 change
 

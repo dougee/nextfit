@@ -14,9 +14,16 @@ BASE = "https://cityofmapleridge.perfectmind.com"
 CALENDAR = BASE + "/23724/Reports/BookMe4BookingPages/Classes?calendarId=108b2c72-baca-46b1-8825-6650e09af976&widgetId=47fd20cf-24b1-4cbe-89a0-d25473cacb49&embed=False"
 LANDING_PATH = "/23724/Reports/BookMe4LandingPages/Class"
 WIDGET = "47fd20cf-24b1-4cbe-89a0-d25473cacb49"
+FITNESS_FACILITIES = frozenset({"maple ridge leisure centre", "albion community centre"})
 
 def clean(value):
     return " ".join(value.split())
+
+
+def fitness_facility(location):
+    """Return an explicitly named Maple Ridge fitness facility, if present."""
+    first = clean(location).split(" - ", 1)[0]
+    return first if first.casefold() in FITNESS_FACILITIES else None
 
 def stamp(value):
     return value.astimezone(UTC).isoformat(timespec="seconds")

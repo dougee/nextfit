@@ -5,7 +5,7 @@ import re
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .calendar import BASE, LANDING_PATH, TZ, WIDGET, opening, stamp
+from .calendar import BASE, LANDING_PATH, TZ, WIDGET, fitness_facility, opening, stamp
 
 
 BOOKING_SCHEMA = """
@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS booking_attempts (
     created_at TEXT NOT NULL,
     at TEXT NOT NULL,
     lease_until TEXT NOT NULL,
-    reference TEXT
+    reference TEXT,
+    room_required INTEGER NOT NULL DEFAULT 1 CHECK(room_required IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS booking_submission_once ON booking_attempts(class_id)
     WHERE status IN ('submitting', 'unknown', 'confirmed', 'duplicate');
@@ -29,13 +30,33 @@ CREATE TABLE IF NOT EXISTS booking_account (
     id INTEGER PRIMARY KEY CHECK(id=1),
     binding TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS booking_checkout_amounts (
+    attempt_id TEXT NOT NULL REFERENCES booking_attempts(id),
+    stage TEXT NOT NULL CHECK(stage IN ('review', 'final')),
+    displayed TEXT NOT NULL,
+    currency_code_displayed INTEGER NOT NULL CHECK(currency_code_displayed IN (0, 1)),
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(attempt_id, stage)
+);
+CREATE TABLE IF NOT EXISTS booking_membership_checks (
+    attempt_id TEXT NOT NULL REFERENCES booking_attempts(id),
+    stage TEXT NOT NULL CHECK(stage IN ('review', 'final')),
+    membership_type TEXT NOT NULL CHECK(membership_type IN ('monthly', 'annual')),
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY(attempt_id, stage)
+);
+CREATE TABLE IF NOT EXISTS booking_order_confirmations (
+    attempt_id TEXT PRIMARY KEY REFERENCES booking_attempts(id),
+    reference TEXT,
+    observed_at TEXT NOT NULL
+);
 """
 
 DETAILS = {
     "preparing": "Authenticated preflight started.",
-    "review": "Authenticated review verified for one participant and an exact CAD $0.00 total.",
+    "review": "Authenticated review verified for one participant and an exact zero checkout total.",
     "submitting": "Supervised final action authorized. Any interruption requires history reconciliation.",
-    "confirmed": "Registration verified in the account registration history.",
+    "confirmed": "The exact registration was confirmed in account history with order evidence.",
     "duplicate": "An existing registration was found in account history.",
     "unknown": "Submission outcome uncertain. Check registration history before taking further action.",
     "dry_run": "Dry run reached verified checkout. The final control was left untouched.",
@@ -43,20 +64,26 @@ DETAILS = {
     "interrupted": "The pre-submit lease expired before any final action.",
     "auth": "The configured account could not be verified. Check or renew the local session.",
     "participant": "The single configured participant could not be verified.",
-    "membership": "The configured monthly membership and its validity could not be verified.",
+    "membership": "An active eligible membership for this participant, class date, activity and facility could not be verified.",
     "availability": "Registration availability could not be verified.",
     "occurrence": "The exact class, location and start could not be verified.",
+    "room": "The original occurrence landing page did not verify the intended room.",
     "checkout": "The expected checkout or registration history controls could not be verified.",
+    "checkout_error": "PerfectMind shows a checkout error. Check registration history before any retry.",
     "cart": "Checkout did not contain exactly one verified registration item.",
-    "price": "The final amount due was not exactly CAD $0.00 or the currency was unclear.",
-    "payment": "Checkout requires payment or contains payment controls.",
+    "price": "The final amount due could not be verified as an approved, unambiguous zero amount.",
+    "payment": "Checkout payment requirements, instrument selection or financial commitments could not be cleared.",
     "challenge": "The portal displayed a challenge, consent prompt, or unexpected dialog.",
+    "recaptcha_manual": "Manual reCAPTCHA verification is required in the browser. Checkout is paused.",
+    "recaptcha_unavailable": "PerfectMind could not connect to reCAPTCHA. Checkout stopped. Check registration history before any retry.",
     "origin": "The browser left or attempted to leave the permitted portal.",
     "browser": "The browser operation failed before submission.",
     "policy": "The occurrence stopped satisfying the current schedule or registration rules.",
     "history_missing": "The registration is still unverified in account history. Do not resubmit.",
     "history_blocked": "The registration history could not be verified. Do not resubmit.",
+    "history_pending": "Account history shows a pending, waitlisted or ambiguous entry. Do not submit.",
 }
+RECAPTCHA_BOOKING_ERRORS = frozenset({"recaptcha_manual", "recaptcha_unavailable"})
 
 
 class LedgerConflict(RuntimeError):
@@ -79,10 +106,20 @@ class Occurrence:
     start: str
     end: str
     url: str
+    room_required: bool = True
 
     @classmethod
-    def from_row(cls, row, id_column="class_id"):
-        return cls(row[id_column], row["name"], row["location"], row["start"], row["end"], row["url"])
+    def from_row(cls, row, id_column="class_id", *, room_required=None):
+        if room_required is None:
+            room_required = bool(row["room_required"]) if "room_required" in row.keys() else True
+        return cls(row[id_column], row["name"], row["location"], row["start"], row["end"], row["url"], room_required)
+
+    @property
+    def verified_location(self):
+        location = self.location if self.room_required else fitness_facility(self.location)
+        if location is None:
+            raise BookingError("occurrence")
+        return location
 
     def check_url(self):
         try:
@@ -130,10 +167,11 @@ class BookingLedger:
             raise BookingError("policy")
         start = datetime.fromisoformat(c["start"])
         rules = db.execute("SELECT * FROM rules WHERE enabled=1 AND source='perfectmind'")
+        scopes = {rule["location_scope"] for rule in rules if self.store.matches(c, rule)}
         if (settings["paused"] or self.store.holiday(c, settings) or self.store.stale(c, settings, clock)
-                or not opening(start) <= clock < start or not any(self.store.matches(c, rule) for rule in rules)):
+                or not opening(start) <= clock < start or not scopes):
             raise BookingError("policy")
-        target = Occurrence.from_row(c, "id")
+        target = Occurrence.from_row(c, "id", room_required="room" in scopes)
         target.check_url()
         return target
 
@@ -190,10 +228,10 @@ class BookingLedger:
             attempt_id = uuid4().hex
             db.execute(
                 """INSERT INTO booking_attempts
-                   (id,class_id,name,location,start,end,url,mode,status,detail,created_at,at,lease_until)
-                   VALUES (?,?,?,?,?,?,?,?,'preparing',?,?,?,?)""",
+                   (id,class_id,name,location,start,end,url,mode,status,detail,created_at,at,lease_until,room_required)
+                   VALUES (?,?,?,?,?,?,?,?,'preparing',?,?,?,?,?)""",
                 (attempt_id, class_id, target.name, target.location, target.start, target.end, target.url,
-                 mode, DETAILS["preparing"], stamp(clock), stamp(clock), stamp(clock + timedelta(minutes=5))),
+                 mode, DETAILS["preparing"], stamp(clock), stamp(clock), stamp(clock + timedelta(minutes=5)), target.room_required),
             )
             self.store.event(db, "booking_preparing", f"{DETAILS['preparing']} Attempt {attempt_id}.", clock)
         return attempt_id, target
@@ -204,6 +242,41 @@ class BookingLedger:
             if attempt is None or attempt["status"] not in expected:
                 raise LedgerConflict("The booking attempt no longer owns this action.")
             self._transition(db, attempt, status, code, reference=reference)
+
+    def record_checkout_amount(self, attempt_id, stage, amount):
+        displayed, code_displayed = amount.audit_fields()
+        if displayed is None:
+            return
+        with self.store.connection(True) as db:
+            db.execute(
+                """INSERT INTO booking_checkout_amounts
+                   (attempt_id, stage, displayed, currency_code_displayed, observed_at) VALUES (?,?,?,?,?)""",
+                (attempt_id, stage, displayed, code_displayed, stamp(self.clock())),
+            )
+
+    def record_membership_check(self, attempt_id, stage, membership_type):
+        with self.store.connection(True) as db:
+            db.execute(
+                """INSERT INTO booking_membership_checks
+                   (attempt_id, stage, membership_type, observed_at) VALUES (?,?,?,?)""",
+                (attempt_id, stage, membership_type, stamp(self.clock())),
+            )
+
+    def record_order_confirmation(self, attempt_id, reference):
+        with self.store.connection(True) as db:
+            recorded = db.execute(
+                """INSERT INTO booking_order_confirmations(attempt_id, reference, observed_at)
+                   SELECT id, ?, ? FROM booking_attempts WHERE id=? AND status='submitting'""",
+                (reference, stamp(self.clock()), attempt_id),
+            )
+            if recorded.rowcount != 1:
+                raise LedgerConflict("The booking attempt no longer owns this confirmation.")
+
+    def order_confirmation(self, attempt_id):
+        with self.store.connection() as db:
+            return db.execute(
+                "SELECT reference FROM booking_order_confirmations WHERE attempt_id=?", (attempt_id,),
+            ).fetchone()
 
     def begin_submission(self, attempt_id, target):
         with self.store.connection(True) as db:

@@ -4,6 +4,7 @@ import base64
 import hmac
 import logging
 import os
+from typing import Literal
 from contextlib import asynccontextmanager, suppress
 from datetime import date, timedelta
 from pathlib import Path
@@ -27,6 +28,10 @@ class Settings(BaseModel):
 class Toggle(BaseModel):
     model_config=ConfigDict(extra="forbid")
     enabled: bool
+
+class Follow(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    location_scope: Literal["room", "facility"] = "room"
 
 def create_app(db_path=None, discovery=discover, background=True):
     store=Store(db_path or os.getenv("NEXTFIT_DB","data/nextfit.db"))
@@ -128,9 +133,10 @@ def create_app(db_path=None, discovery=discover, background=True):
     @app.post("/api/demo")
     def demo(): return {"count":store.seed_demo()}
     @app.post("/api/follow/{class_id:path}")
-    def follow(class_id:str):
-        try: store.follow(class_id)
+    def follow(class_id:str, value: Follow | None = None):
+        try: store.follow(class_id, location_scope=value.location_scope if value else "room")
         except KeyError: raise HTTPException(404,"Class not found")
+        except ValueError as error: raise HTTPException(422, str(error)) from None
         return {"ok":True}
     @app.patch("/api/rules/{rid}")
     def toggle(rid:int, value:Toggle):

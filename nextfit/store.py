@@ -4,15 +4,22 @@ import sqlite3
 import os
 from pathlib import Path
 from uuid import uuid4
-from .calendar import TZ, UTC, opening, stamp, clean
+from .calendar import TZ, UTC, opening, stamp, clean, fitness_facility
 from .booking_store import BOOKING_SCHEMA
 
-SCHEMA = """
+RULES_SCHEMA = """CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL,
+    weekday INTEGER NOT NULL, local_time TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL, location_scope TEXT NOT NULL DEFAULT 'room' CHECK(location_scope IN ('room', 'facility')),
+    UNIQUE(name, location, weekday, local_time, source, location_scope)
+)"""
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 1, holiday_from TEXT, holiday_to TEXT, last_sync TEXT, sync_status TEXT NOT NULL DEFAULT 'Not run', last_tick TEXT);
 INSERT OR IGNORE INTO settings(id) VALUES(1);
 CREATE TABLE IF NOT EXISTS classes (id TEXT PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, opens TEXT NOT NULL, source TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', course TEXT NOT NULL DEFAULT '', availability TEXT NOT NULL, public_fee TEXT NOT NULL, action TEXT NOT NULL, demo_cents INTEGER, demo_member INTEGER, seen TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS class_start_idx ON classes(start);
-CREATE TABLE IF NOT EXISTS rules(id INTEGER PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL, weekday INTEGER NOT NULL, local_time TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL, UNIQUE(name,location,weekday,local_time,source));
+{RULES_SCHEMA};
 CREATE TABLE IF NOT EXISTS attempts(class_id TEXT PRIMARY KEY REFERENCES classes(id), status TEXT NOT NULL, detail TEXT NOT NULL, at TEXT NOT NULL, reference TEXT);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
 """
@@ -31,6 +38,15 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             db.executescript(BOOKING_SCHEMA)
+        with self.connection(True) as db:
+            if "location_scope" not in {column["name"] for column in db.execute("PRAGMA table_info(rules)")}:
+                db.execute("ALTER TABLE rules RENAME TO rules_previous")
+                db.execute(RULES_SCHEMA)
+                db.execute("""INSERT INTO rules(id,name,location,weekday,local_time,enabled,source)
+                              SELECT id,name,location,weekday,local_time,enabled,source FROM rules_previous""")
+                db.execute("DROP TABLE rules_previous")
+            if "room_required" not in {column["name"] for column in db.execute("PRAGMA table_info(booking_attempts)")}:
+                db.execute("ALTER TABLE booking_attempts ADD COLUMN room_required INTEGER NOT NULL DEFAULT 1 CHECK(room_required IN (0, 1))")
 
     @contextmanager
     def connection(self, write=False):
@@ -77,12 +93,22 @@ class Store:
             db.execute("UPDATE settings SET sync_status=? WHERE id=1",(detail,))
             self.event(db,"discovery_error",detail)
 
-    def follow(self, class_id):
+    def follow(self, class_id, *, location_scope="room"):
+        if location_scope not in {"room", "facility"}:
+            raise ValueError("Choose an exact location or a facility")
         with self.connection(True) as db:
             c=db.execute("SELECT * FROM classes WHERE id=?",(class_id,)).fetchone()
             if not c: raise KeyError(class_id)
             local=datetime.fromisoformat(c["start"]).astimezone(TZ)
-            db.execute("INSERT INTO rules(name,location,weekday,local_time,source) VALUES(?,?,?,?,?) ON CONFLICT(name,location,weekday,local_time,source) DO UPDATE SET enabled=1",(c["name"],c["location"],local.weekday(),local.strftime("%H:%M"),c["source"]))
+            location = c["location"]
+            if location_scope == "facility":
+                location = fitness_facility(location) if c["source"] == "perfectmind" else None
+                if location is None:
+                    raise ValueError("A recognized PerfectMind facility is required")
+            db.execute("""INSERT INTO rules(name, location, weekday, local_time, source, location_scope)
+                          VALUES (?, ?, ?, ?, ?, ?)
+                          ON CONFLICT(name, location, weekday, local_time, source, location_scope) DO UPDATE SET enabled=1""",
+                       (c["name"], location, local.weekday(), local.strftime("%H:%M"), c["source"], location_scope))
             self.event(db,"rule",f"Following {c['name']} on {local.strftime('%A %H:%M')}")
     
     def toggle_rule(self, rid, enabled):
@@ -104,7 +130,11 @@ class Store:
     @staticmethod
     def matches(c,r):
         local=datetime.fromisoformat(c["start"]).astimezone(TZ)
-        return c["source"]==r["source"] and clean(c["name"]).casefold()==clean(r["name"]).casefold() and clean(c["location"]).casefold()==clean(r["location"]).casefold() and local.weekday()==r["weekday"] and local.strftime("%H:%M")==r["local_time"] and r["enabled"]
+        location = fitness_facility(c["location"]) if r["location_scope"] == "facility" else c["location"]
+        return (r["enabled"] and c["source"] == r["source"] and location is not None
+                and clean(c["name"]).casefold() == clean(r["name"]).casefold()
+                and clean(location).casefold() == clean(r["location"]).casefold()
+                and local.weekday() == r["weekday"] and local.strftime("%H:%M") == r["local_time"])
 
     @staticmethod
     def holiday(c,settings):
@@ -132,7 +162,7 @@ class Store:
                     # A closed card is valid for discovery, not a ready booking.
                     continue
                 if c["source"]=="perfectmind":
-                    status,detail,ref="manual_ready","Booking window open. Verify availability and the final CAD $0.00 amount in PerfectMind.",None
+                    status,detail,ref="manual_ready","Booking window open. Verify availability and the final $0.00 amount in PerfectMind.",None
                 elif c["demo_member"] != 1:
                     status,detail,ref="demo_blocked","Simulation: membership not verified.",None
                 elif c["demo_cents"] != 0:
@@ -155,7 +185,9 @@ class Store:
             classes=[]
             for c in db.execute("SELECT c.*,a.status,a.detail,a.at,a.reference FROM classes c LEFT JOIN attempts a ON a.class_id=c.id WHERE c.start>? ORDER BY start",(stamp(clock),)):
                 c=dict(c)
-                c["following"]=any(self.matches(c,r) for r in rules)
+                c["following_scopes"] = sorted({r["location_scope"] for r in rules if self.matches(c, r)})
+                c["following"] = bool(c["following_scopes"])
+                c["facility"] = fitness_facility(c["location"]) if c["source"] == "perfectmind" else None
                 c["stale"]=self.stale(c,settings,clock)
                 c["holiday"]=self.holiday(c,settings)
                 for key in ("start","end","opens","at"): c[key+"_local"]=wall(c[key])
@@ -163,9 +195,19 @@ class Store:
             log=[dict(r) for r in db.execute("SELECT a.*,c.name,c.location,c.start,c.source FROM attempts a JOIN classes c ON c.id=a.class_id ORDER BY a.at DESC LIMIT 100")]
             events=[dict(r) for r in db.execute("SELECT * FROM events ORDER BY id DESC LIMIT 30")]
             booking_history = [dict(row) for row in db.execute(
-                """SELECT id AS attempt_id, class_id, name, location, start, status, detail, at, reference, lease_until,
-                          mode, 'perfectmind' AS source
-                   FROM booking_attempts ORDER BY at DESC, rowid DESC LIMIT 100"""
+                """SELECT a.id AS attempt_id, a.class_id, a.name, a.location, a.start, a.status, a.detail, a.at,
+                          a.reference, a.lease_until, a.mode, 'perfectmind' AS source,
+                          COALESCE(f.displayed, r.displayed) AS checkout_amount,
+                          COALESCE(f.currency_code_displayed, r.currency_code_displayed) AS currency_code_displayed,
+                          COALESCE(f.stage, r.stage) AS checkout_amount_stage,
+                          COALESCE(fm.membership_type, rm.membership_type) AS membership_type,
+                          COALESCE(fm.stage, rm.stage) AS membership_check_stage
+                   FROM booking_attempts a
+                   LEFT JOIN booking_checkout_amounts f ON f.attempt_id=a.id AND f.stage='final'
+                   LEFT JOIN booking_checkout_amounts r ON r.attempt_id=a.id AND r.stage='review'
+                   LEFT JOIN booking_membership_checks fm ON fm.attempt_id=a.id AND fm.stage='final'
+                   LEFT JOIN booking_membership_checks rm ON rm.attempt_id=a.id AND rm.stage='review'
+                   ORDER BY a.at DESC, a.rowid DESC LIMIT 100"""
             )]
             for c in log + booking_history:
                 for key in ("start","at"): c[key+"_local"]=wall(c[key])

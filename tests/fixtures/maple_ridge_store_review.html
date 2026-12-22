@@ -1,0 +1,37 @@
+<div class="checkout-shopping-cart">
+  <div class="container">
+    <div><div class="your-cart">Order Summary</div></div>
+    <table class="items">
+      <tbody>
+        <tr>
+          <td>
+            <div><span class="item-name" data-bind="text: name">Pilates</span></div>
+            <div class="item-details">
+              <div>Test participant</div><div>123456</div><div>20/12/2026, 08:00 am - 09:00 am</div>
+            </div>
+          </td>
+          <td><div><span>$0.00</span></div></td>
+          <td class="remove-cart-item-cell"><button class="remove-cart-item">Remove</button></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="order-summary">
+      <div class="summary-detail"><span>Subtotal</span><div class="subtotal-summary"><div>$0.00</div></div></div>
+    </div>
+  </div>
+</div>
+<div class="servicefeeandTotal-container">
+  <div class="totalfee-container">
+    <div class="total-label"><span>Total</span></div>
+    <div class="total-amount-group"><div class="total-amount">$0.00</div></div>
+  </div>
+</div>
+<div class="checkout-payment">
+  <ko-components class="checkout payment">
+    <div><h2 class="section-header guest-checkout-payment">Payment Method</h2></div>
+    <div class="org-payment-type payment-type-disabled">
+      <div><div class="payment-radio"><input type="radio"></div></div>
+    </div>
+  </ko-components>
+  <div><div><button>Place My Order</button></div></div>
+</div>

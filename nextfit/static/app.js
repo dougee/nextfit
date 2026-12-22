@@ -42,7 +42,16 @@ function classRow(c,calendar){
  else if(c.detail)content.append(make("p","",c.detail));
  row.append(content);
  const actions=make("div","row-actions");actions.append(status(c));
- if(calendar){if(c.following)actions.append(pill("Following","good"));else if(!c.stale)actions.append(button("Follow weekly",()=>act(()=>api("/api/follow/"+encodeURIComponent(c.id),"POST"),"Added recurring class.")));}
+ if(calendar){
+   if(c.following)actions.append(pill("Following","good"));
+   if(!c.stale){
+     const follow=(scope)=>act(()=>api("/api/follow/"+encodeURIComponent(c.id),"POST",{location_scope:scope}),"Added recurring class.");
+     if(!c.following_scopes.includes("room") && (!c.facility || c.location!==c.facility))
+       actions.append(button(c.facility?"Follow this room weekly":"Follow weekly",()=>follow("room")));
+     if(c.facility && !c.following_scopes.includes("facility"))
+       actions.append(button("Follow any room at this facility",()=>follow("facility")));
+   }
+ }
  if(c.source==="perfectmind"&&!c.stale&&c.url){const a=make("a","secondary","View in portal ↗");a.href=c.url;a.target="_blank";a.rel="noopener";actions.append(a);}
  row.append(actions);return row;
 }
@@ -108,6 +117,7 @@ function render(){
  data.rules.forEach(r=>{
    const row=make("div","row"),content=make("div","grow");
    content.append(make("strong","",r.name+(r.source==="demo"?" · Demo":"")),make("p","",days[r.weekday]+" · "+r.local_time+" · "+r.location));
+   if(r.location_scope==="facility")content.append(make("p","","Any room at this facility"));
    row.append(content,pill(r.enabled?"Enabled":"Paused",r.enabled?"good":""),
      button(r.enabled?"Disable":"Enable",()=>act(()=>api("/api/rules/"+r.id,"PATCH",{enabled:!r.enabled}),"Rule updated.")));
    rules.append(row);
@@ -118,6 +128,14 @@ function render(){
  entries.forEach(c=>{
    const row=make("div","row"),content=make("div","grow");
    content.append(make("strong","",c.name+(c.source==="demo"?" · Demo":"")),make("p","",full(c.start_local)+" · "+c.location),make("p","",c.detail),make("p","",full(c.at_local)+(c.reference?" · "+c.reference:"")));
+   if(c.checkout_amount){
+     const label=c.checkout_amount_stage==="final"?"Final checkout total ":"Initial checkout total ";
+     content.append(make("p","",label+c.checkout_amount+(c.currency_code_displayed?" · Currency code displayed":" · Currency code not displayed")));
+   }
+   if(c.membership_type){
+     const label=c.membership_check_stage==="final"?"Final membership check ":"Initial membership check ";
+     content.append(make("p","",label+c.membership_type+" · Participant, date, activity and facility verified"));
+   }
    if(c.attempt_id)content.append(make("p","",(c.mode==="dry_run"?"Dry run":"Supervised")+" · "+c.attempt_id));
    row.append(content,status(c));history.append(row);
  });

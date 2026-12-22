@@ -1,11 +1,14 @@
 """Playwright adapter for an observed, explicitly bound PerfectMind workflow."""
 from dataclasses import dataclass
+from datetime import date
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-from .booking import Registration, Review, validate_review
+from .booking import HistoryMatch, HistoryStatus, OrderConfirmation, Registration, Review
 from .booking_store import BookingError
-from .calendar import BASE, clean
-from .perfectmind_session import PORTAL_ORIGINS, disallowed_navigation, portal_origin, same_origin
+from .calendar import BASE, clean, fitness_facility
+from .maple_ridge_review import inspect_review_controls, verify_checkout_challenge
+from .membership import Membership, membership_type, select_membership
+from .perfectmind_session import CHECKOUT_ORIGIN, PORTAL_ORIGINS, disallowed_navigation, portal_origin, same_origin
 
 
 @dataclass(frozen=True)
@@ -13,7 +16,31 @@ class OccurrenceFields:
     identifier: str
     name: str
     start: str
-    location: str
+    location: str | None
+
+
+@dataclass(frozen=True)
+class MembershipFields:
+    inventory: str
+    rows: str
+    label: str
+    participant: str
+    status: str
+    valid_from: str
+    valid_through: str
+    activities: str
+    facilities: str
+
+
+@dataclass(frozen=True)
+class ConfirmationFields:
+    root: str
+    status: str
+    success_label: str
+    participant: str
+    occurrence: OccurrenceFields
+    order_reference: str
+    in_checkout: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +66,7 @@ class Workflow:
     selection: str
     participant_select: str
     membership_select: str
+    membership_fields: MembershipFields
     advance: str
     checkout: str
     checkout_items: str
@@ -56,6 +84,7 @@ class Workflow:
     checkout_origin: str = BASE
     checkout_frame: str | None = None
     selection_in_checkout: bool = False
+    confirmation: ConfirmationFields | None = None
 
 
 # Supply this binding only after the local walkthrough verifies each live control.
@@ -67,6 +96,8 @@ class PlaywrightBooking:
     def __init__(self, page, workflow):
         self.page = page
         self.workflow = workflow
+        self.membership = None
+        self.verified_occurrence = None
         if workflow.checkout_origin not in PORTAL_ORIGINS:
             raise BookingError("origin")
         self.interrupted = False
@@ -105,6 +136,8 @@ class PlaywrightBooking:
             raise BookingError("challenge")
         if any(self._visible(doc, self.workflow.login).count() for doc in documents):
             raise BookingError("auth")
+        if same_origin(surface.url, CHECKOUT_ORIGIN):
+            verify_checkout_challenge(surface)
 
     def _read(self, root, selector, code="checkout"):
         field = self._visible(root, selector)
@@ -115,13 +148,47 @@ class PlaywrightBooking:
             raise BookingError(code)
         return value
 
-    def _occurrence(self, root, fields):
-        return Registration(
-            self._read(root, fields.identifier, "occurrence"),
-            self._read(root, fields.name, "occurrence"),
-            self._read(root, fields.start, "occurrence"),
-            self._read(root, fields.location, "occurrence"),
-        )
+    def _occurrence(self, root, fields, target, *, linked_checkout=False):
+        if target is None:
+            raise BookingError("occurrence")
+        identifier = self._read(root, fields.identifier, "occurrence")
+        name = self._read(root, fields.name, "occurrence")
+        start = self._read(root, fields.start, "occurrence")
+        if fields.location is not None:
+            location = self._read(root, fields.location, "occurrence")
+            if not target.room_required:
+                location = fitness_facility(location) or location
+        else:
+            observed = self.verified_occurrence
+            # The embedded item has its own canonical occurrence key. A matching
+            # name and time alone cannot carry the landing page's room forward.
+            if not linked_checkout or observed is None or (identifier, name, start) != (
+                observed.class_id, observed.name, observed.start,
+            ):
+                raise BookingError("occurrence")
+            location = observed.verified_location
+        return Registration(identifier, name, start, location)
+
+    def _memberships(self, selection):
+        w = self.workflow
+        fields = w.membership_fields
+        inventory = self._visible(selection, fields.inventory)
+        if inventory.count() != 1:
+            raise BookingError("membership")
+        for row in self._visible(inventory, fields.rows).all():
+            label = self._read(row, fields.label, "membership")
+            if not membership_type(label) or self._read(row, fields.status, "membership") != w.active_label:
+                continue
+            try:
+                valid_from = date.fromisoformat(self._read(row, fields.valid_from, "membership"))
+                valid_through = date.fromisoformat(self._read(row, fields.valid_through, "membership"))
+            except ValueError:
+                continue
+            yield Membership(
+                label, self._read(row, fields.participant, "membership"), True, valid_from, valid_through,
+                tuple(clean(item.inner_text()) for item in self._visible(row, fields.activities).all()),
+                tuple(clean(item.inner_text()) for item in self._visible(row, fields.facilities).all()),
+            )
 
     def _screen(self, page, selector, surface=None, origin=None):
         surface = page if surface is None else surface
@@ -196,34 +263,42 @@ class PlaywrightBooking:
             matches = []
             expected = Registration.for_occurrence(target)
             for row in self._visible(screen, w.history_rows).all():
-                registration = self._occurrence(row, w.history_occurrence)
+                registration = self._occurrence(row, w.history_occurrence, target)
                 if registration.class_id == target.class_id and registration != expected:
                     raise BookingError("occurrence")
                 if registration == expected:
-                    if self._read(row, w.history_status) != w.registered_label:
-                        raise BookingError("checkout")
                     if self._read(row, w.history_participant, "participant") != account.participant:
                         raise BookingError("participant")
+                    displayed_status = self._read(row, w.history_status)
+                    status = HistoryStatus.REGISTERED if displayed_status == w.registered_label else {
+                        "cancelled": HistoryStatus.CANCELLED,
+                        "canceled": HistoryStatus.CANCELLED,
+                        "waitlisted": HistoryStatus.WAITLISTED,
+                        "pending": HistoryStatus.PENDING,
+                    }.get(displayed_status.casefold(), HistoryStatus.UNKNOWN)
                     reference = self._visible(row, w.history_reference)
                     if reference.count() > 1:
                         raise BookingError("checkout")
-                    matches.append(clean(reference.inner_text()) if reference.count() else "")
+                    matches.append(HistoryMatch(status, clean(reference.inner_text()) if reference.count() else None))
             self._guard(page, origin=BASE)
             if len(matches) > 1:
                 raise BookingError("checkout")
-            return matches[0] if matches else None
+            return matches[0] if matches else HistoryMatch(HistoryStatus.ABSENT)
         finally:
             page.close()
 
     def prepare(self, target, account):
         w = self.workflow
         page = self.page
+        self.membership = None
+        self.verified_occurrence = None
         self._visit(page, target.url)
         landing = self._screen(page, w.landing, origin=BASE)
         if self._read(page, w.account, "auth") != account.account:
             raise BookingError("auth")
-        if self._occurrence(landing, w.landing_occurrence) != Registration.for_occurrence(target):
+        if self._occurrence(landing, w.landing_occurrence, target) != Registration.for_occurrence(target):
             raise BookingError("occurrence")
+        self.verified_occurrence = target
         if self._read(landing, w.availability, "availability") != w.available_label:
             raise BookingError("availability")
         self._button(page, landing, w.begin, origin=BASE).click()
@@ -231,7 +306,10 @@ class PlaywrightBooking:
         origin = w.checkout_origin if w.selection_in_checkout else BASE
         selection = self._screen(page, w.selection, surface, origin)
         self._choose(page, selection, w.participant_select, account.participant, "participant", surface, origin)
-        self._choose(page, selection, w.membership_select, account.membership, "membership", surface, origin)
+        self.membership = select_membership(
+            self._memberships(selection), target, account.participant, account.membership,
+        )
+        self._choose(page, selection, w.membership_select, self.membership.label, "membership", surface, origin)
         # A collapsed single-step checkout must have its own reviewed binding.
         if self._visible(surface, w.checkout).count() or self._visible(surface, w.submit).count():
             raise BookingError("checkout")
@@ -244,24 +322,47 @@ class PlaywrightBooking:
         screen = self._screen(page, w.checkout, surface, w.checkout_origin)
         self._button(page, screen, w.submit, surface, w.checkout_origin)
         documents = (page,) if surface is page else (page, surface)
+        maple_ridge = inspect_review_controls(page) if w is MAPLE_RIDGE_WORKFLOW else None
         review = Review(
             account=self._read(surface, w.account, "auth"),
             participants=tuple(clean(p.inner_text()) for p in self._visible(screen, w.checkout_participants).all()),
             membership=self._read(screen, w.checkout_membership, "membership"),
             membership_valid=self._read(screen, w.membership_state, "membership") == w.active_label,
-            items=tuple(self._occurrence(item, w.checkout_occurrence)
+            items=tuple(self._occurrence(item, w.checkout_occurrence, self.verified_occurrence, linked_checkout=True)
                         for item in self._visible(screen, w.checkout_items).all()),
-            amount_due=self._read(screen, w.amount_due, "price"),
+            amount_due=maple_ridge.amount if maple_ridge else self._read(screen, w.amount_due, "price"),
             payment_required=self._read(screen, w.payment_state, "payment") != w.no_payment_label
+            or (maple_ridge is not None and not maple_ridge.payment_clear)
             or any(self._visible(doc, rule).count() for doc in documents for rule in w.payment_controls),
             available=self._read(screen, w.checkout_availability, "availability") == w.available_label,
+            membership_evidence=self.membership,
         )
         self._guard(page, surface, w.checkout_origin)
         return review
 
-    def final_control(self, target, account):
-        validate_review(self.review(), target, account)
+    def final_control(self):
+        review = self.review()
         w = self.workflow
         surface = self._checkout_surface()
         screen = self._screen(self.page, w.checkout, surface, w.checkout_origin)
-        return self._button(self.page, screen, w.submit, surface, w.checkout_origin).click
+        return review, self._button(self.page, screen, w.submit, surface, w.checkout_origin).click
+
+    def order_confirmation(self, target, account):
+        fields = self.workflow.confirmation
+        if fields is None:
+            return None
+        page = self.page
+        surface = self._checkout_surface() if fields.in_checkout else page
+        origin = self.workflow.checkout_origin if fields.in_checkout else BASE
+        root = self._screen(page, fields.root, surface, origin)
+        if self._read(root, fields.status) != fields.success_label:
+            raise BookingError("checkout")
+        if self._read(root, fields.participant, "participant") != account.participant:
+            raise BookingError("participant")
+        if self._occurrence(root, fields.occurrence, target) != Registration.for_occurrence(target):
+            raise BookingError("occurrence")
+        reference = self._visible(root, fields.order_reference)
+        if reference.count() > 1:
+            raise BookingError("checkout")
+        self._guard(page, surface, origin)
+        return OrderConfirmation(clean(reference.inner_text()) if reference.count() else None)

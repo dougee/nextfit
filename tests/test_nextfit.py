@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from tempfile import TemporaryDirectory
 from pathlib import Path
+import sqlite3
 import unittest
 from fastapi.testclient import TestClient
 from nextfit.calendar import parse_row, opening, localize, TZ, stamp
@@ -72,6 +73,30 @@ class StoreTests(unittest.TestCase):
     def test_follow_multiple_weeks(self):
         c=self.item("Pilates");self.s.follow(c["id"])
         self.assertEqual(sum(c["following"] for c in self.s.dashboard(CLOCK)["classes"]),3)
+    def test_explicit_facility_rule_follows_other_rooms_only_at_that_facility(self):
+        original = parse_row(ROW)
+        different_room = dict(original, id="room-two", location="Maple Ridge Leisure Centre - Spin Studio")
+        other_facility = dict(original, id="other-facility", location="Albion Community Centre - Spin Studio")
+        self.s.import_classes([original, different_room, other_facility], "perfectmind", CLOCK)
+        self.s.follow(original["id"])
+        self.s.follow(original["id"], location_scope="facility")
+        scopes = {item["id"]: item["following_scopes"] for item in self.s.dashboard(CLOCK)["classes"]}
+        self.assertEqual(scopes[original["id"]], ["facility", "room"])
+        self.assertEqual(scopes[different_room["id"]], ["facility"])
+        self.assertEqual(scopes[other_facility["id"]], [])
+        with self.assertRaises(ValueError):
+            self.s.follow(self.item("Group Spin")["id"], location_scope="facility")
+
+    def test_legacy_rule_migration_preserves_exact_scope_and_disabled_state(self):
+        path = Path(self.tmp.name) / "legacy.db"
+        with sqlite3.connect(path) as db:
+            db.execute("""CREATE TABLE rules(id INTEGER PRIMARY KEY, name TEXT NOT NULL, location TEXT NOT NULL,
+                       weekday INTEGER NOT NULL, local_time TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                       source TEXT NOT NULL, UNIQUE(name,location,weekday,local_time,source))""")
+            db.execute("INSERT INTO rules VALUES(7,'Pilates',?,6,'08:00',0,'perfectmind')", (ROW["location"],))
+        [rule] = Store(path).dashboard(CLOCK)["rules"]
+        self.assertEqual((rule["id"], rule["location"], rule["enabled"], rule["location_scope"]),
+                         (7, ROW["location"], 0, "room"))
     def test_wrong_fee(self):
         c=self.item("Yoga");self.s.follow(c["id"]);self.unpause()
         self.s.tick(datetime.fromisoformat(c["opens"]))

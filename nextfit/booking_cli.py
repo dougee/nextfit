@@ -1,5 +1,6 @@
 """Local, explicitly invoked PerfectMind session and booking controls."""
 import argparse
+from getpass import getpass
 import hmac
 import json
 import os
@@ -10,8 +11,11 @@ import sys
 from playwright.sync_api import Error as PlaywrightError
 
 from .booking import Account, reconcile, run_booking
-from .booking_store import BookingError, BookingLedger, LedgerConflict
-from .calendar import TZ
+from .booking_store import DETAILS, RECAPTCHA_BOOKING_ERRORS, BookingError, BookingLedger, LedgerConflict
+from .calendar import CALENDAR, TZ
+from .maple_ridge_account import inspect_account_controls
+from .maple_ridge_landing import verify_landing
+from .maple_ridge_review import inspect_review_controls
 from .perfectmind_booking import MAPLE_RIDGE_WORKFLOW, PlaywrightBooking
 from .perfectmind_session import (
     BROWSER_ENGINES, DEFAULT_BROWSER, BrowserDiagnostics, LocalSession, SessionError,
@@ -28,17 +32,23 @@ def arguments(argv):
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("login", help="log in manually and explicitly save a private local session")
+    commands.add_parser("configure-account", help="enter expected display labels privately on this machine")
     commands.add_parser("forget-session", help="remove stored PerfectMind session state")
     inspect = commands.add_parser("inspect", help="walk through a headed checkout and stop before submission")
     inspect.add_argument("occurrence", nargs="?")
     inspect.add_argument("--fresh", action="store_true", help="start without saved authentication")
     inspect.add_argument("--diagnostics", action="store_true", help="report only hostnames and browser error categories")
     inspect.add_argument("--save-session", action="store_true", help="offer to save state at the end of the walkthrough")
+    checks = inspect.add_mutually_exclusive_group()
+    checks.add_argument("--check-review", action="store_true", help="inspect the final review controls without clicking them")
+    checks.add_argument("--check-account", action="store_true", help="inspect the My Info membership and Schedules list")
     commands.add_parser("candidates", help="list eligible occurrences and their public identifiers")
     for name in ("dry-run", "supervise"):
         command = commands.add_parser(name)
         command.add_argument("occurrence")
         command.add_argument("--notify-desktop", action="store_true", help="send the outcome to this desktop")
+        if name == "dry-run":
+            command.add_argument("--manual-login", action="store_true", help="sign in manually in a fresh, unsaved browser")
     recover = commands.add_parser("reconcile", help="check history for an uncertain attempt without submitting")
     recover.add_argument("attempt")
     recover.add_argument("--notify-desktop", action="store_true", help="send the outcome to this desktop")
@@ -56,7 +66,7 @@ def approve(page, target):
     page.bring_to_front()
     answer = ask_in_terminal(
         page, f"Review {target.name} at {target.location}, {start} Vancouver time, in the browser. "
-        "If the final amount due is CAD $0.00 and the class, participant and pass are correct, "
+        "If the final amount is exactly zero and the class, participant and pass are correct, "
         "type BOOK here within two minutes. Press Enter to decline.",
         timeout=120,
     )
@@ -75,9 +85,31 @@ def notify_desktop(result):
         print("The desktop notification could not be delivered.", file=sys.stderr)
 
 
+def check_manual_review(page, diagnostics):
+    while True:
+        try:
+            inspect_review_controls(page).report()
+            return
+        except BookingError as error:
+            if error.code not in RECAPTCHA_BOOKING_ERRORS:
+                raise
+            if diagnostics is not None:
+                diagnostics.checkout_challenge(error.code)
+            print(str(error), flush=True)
+            if error.code == "recaptcha_unavailable":
+                ask_in_terminal(page, "Firefox is open for inspection. Press Enter to close it.", timeout=None)
+                raise
+            answer = ask_in_terminal(
+                page, "Handle the verification yourself in Firefox. Type CHECK to inspect the review again without submitting, "
+                      "or press Enter to close Firefox.", timeout=None,
+            )
+            if answer != "CHECK":
+                raise
+
+
 def run(args):
     if args.command in {"dry-run", "supervise", "reconcile"} and MAPLE_RIDGE_WORKFLOW is None:
-        raise SessionError("The live checkout and history controls are awaiting a supervised walkthrough.")
+        raise SessionError("Live checkout and registration-history selector validation is incomplete.")
     if args.command in {"candidates", "inspect", "dry-run", "supervise", "reconcile"}:
         if args.command != "inspect" or args.occurrence:
             store = Store(os.getenv("NEXTFIT_DB", "data/nextfit.db"))
@@ -96,29 +128,62 @@ def run(args):
     if args.command == "forget-session":
         with session.exclusive():
             session.forget(args.browser)
+    elif args.command == "configure-account":
+        if not sys.stdin.isatty():
+            raise SessionError("Use a local interactive terminal to enter the expected account labels.")
+        config = {
+            "account": getpass("Expected signed-in account display name: "),
+            "participant": getpass("Expected participant display name: "),
+            "membership": getpass("Preferred eligible membership label (optional): "),
+        }
+        Account.from_config(config)
+        with session.exclusive():
+            session.save_account(config)
     elif args.command == "login":
         walkthrough(session, engine=args.browser, fresh=True, save=True)
     elif args.command == "inspect":
-        url = ledger.eligible(args.occurrence).url if args.occurrence else None
+        target = ledger.eligible(args.occurrence) if args.occurrence else None
         diagnostics = BrowserDiagnostics() if args.diagnostics else None
+        check = prompt = None
+        if args.check_account:
+            if target is None:
+                raise SessionError("Specify the intended occurrence for account and Schedules inspection.")
+            config = session.load("account.json")
+            expected = Account.from_config(config).account if config is not None else None
+            check = lambda page: inspect_account_controls(page, target, expected_account=expected).report()
+            prompt = "Open My Info, then type CHECK to inspect the account and Schedules, or press Enter to close."
+        elif args.check_review:
+            check = lambda page: check_manual_review(page, diagnostics)
+            prompt = "Stop before Place My Order and type CHECK to inspect the review, or press Enter to close."
         try:
             walkthrough(
                 session, engine=args.browser, fresh=args.fresh, save=args.save_session,
-                review_url=url, diagnostics=diagnostics,
+                review_url=target.url if target else None,
+                review_check=(lambda page: verify_landing(page, target, require_room=False)) if target else None,
+                final_check=check, check_prompt=prompt,
+                diagnostics=diagnostics,
             )
         finally:
             if diagnostics is not None:
                 diagnostics.report(args.browser)
     else:
         with session.exclusive():
-            state = session.load_state(args.browser)
-            if state is None:
+            manual = args.command == "dry-run" and args.manual_login
+            state = None if manual else session.load_state(args.browser)
+            if state is None and not manual:
                 raise SessionError("Open the local login command before running an authenticated booking check.")
-            account = Account.from_config(session.load("account.json"))
+            config = session.load("account.json")
+            if config is None:
+                raise SessionError("Run configure-account locally to enter the expected account labels.")
+            account = Account.from_config(config)
             identity = json.dumps([account.account, account.participant], ensure_ascii=False).encode()
             binding = hmac.digest(session.account_key(), identity, "sha256").hex()
             ledger = BookingLedger(store, now, binding)
             with headed_page(state, engine=args.browser) as page:
+                if manual:
+                    page.goto(CALENDAR)
+                    if ask_in_terminal(page, "Sign in manually. Type CONTINUE here once the correct account is visible.") != "CONTINUE":
+                        raise SessionError("The dry run ended before manual sign-in was confirmed.")
                 portal = PlaywrightBooking(page, MAPLE_RIDGE_WORKFLOW)
                 if args.command == "reconcile":
                     result = reconcile(ledger, portal, account, args.attempt)
@@ -128,6 +193,8 @@ def run(args):
                 print(f"{result.attempt_id} | {result.status} | {result.detail}")
                 if args.notify_desktop:
                     notify_desktop(result)
+                if any(result.detail == DETAILS[code] for code in RECAPTCHA_BOOKING_ERRORS):
+                    ask_in_terminal(page, "The browser is open for review. Press Enter when you want to close it.", timeout=None)
                 return 0 if result.status in {"confirmed", "duplicate", "dry_run"} else 1
     return 0
 
